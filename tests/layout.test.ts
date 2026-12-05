@@ -501,3 +501,138 @@ test('a mixed-direction region bridge leaves and enters its faces rather than ru
   assert.ok(last.control2.x > last.end.x);
   assertLayout(layout);
 });
+
+test('compound return edges keep external entry nodes ahead of nested subgraphs', async () => {
+  const input = await graph(`flowchart TB
+    inet([Internet])
+    subgraph org[Org]
+      subgraph pub[Public]
+        alb[ALB]
+        nat[NAT]
+      end
+      subgraph app[App]
+        web[Web] --> worker[Worker]
+      end
+      alb --> web
+      worker -. Egress .-> nat
+    end
+    inet --> alb
+    nat --> inet
+  `);
+  const layout = await layoutGraph(input, engine, { automatic: true, detail: true });
+  assertLayout(layout);
+  const inet = layout.nodes.find(node => node.node.id === 'inet')!;
+  const alb = layout.nodes.find(node => node.node.id === 'alb')!;
+  assert.ok(inet.y < alb.y, 'External entry node must stay above the subgraph it enters');
+});
+
+test('dotted-only sinks do not become orphan upstream sections ahead of primary stages', async () => {
+  const input = await graph(`flowchart TB
+    req([Request])
+    subgraph s1[Collectors]
+      a[ID]
+      b[Device]
+      c[Network]
+    end
+    subgraph s2[Engine]
+      eval[OPA] --> score{Verdict}
+    end
+    subgraph s3[Enforcement]
+      allow[Allow]
+      mfa[MFA]
+      deny[Deny]
+    end
+    siem[(SIEM)]
+    req --> a & b & c
+    a & b & c --> eval
+    score -->|Ok| allow
+    score -->|Step-up| mfa
+    mfa -->|Pass| eval
+    score -->|Block| deny
+    allow -. Audit .-> siem
+    mfa -. Audit .-> siem
+    deny -. Audit .-> siem
+  `);
+  const structure = buildStructure(input, true);
+  assert.ok(structure.sections.every(section => section.nodeIds.length > 1), 'Connected singleton sinks are absorbed rather than isolated');
+  const siemSection = structure.sectionByEntity.get('siem');
+  assert.equal(siemSection, structure.sectionByEntity.get('allow'));
+  const layout = await layoutGraph(input, engine, { automatic: true, detail: true, aspectRatio: 1.8 });
+  assertLayout(layout);
+});
+
+test('complex cyclic multi-subgraph graphs with dense labels route cleanly without detaching endpoints or covering group headers', async () => {
+  const input = await graph(`flowchart TB
+    subgraph browser[Browser]
+      spa[SPA] --> cookie[Cookie]
+    end
+    subgraph bff[BFF]
+      login[Login] --> sess[(Session)]
+      callback[Callback] --> sess
+      proxy[Proxy] --> sess
+      proxy --> refresh[Refresh] --> sess
+    end
+    subgraph idp[IdP]
+      auth[Authorize] --> mfa{MFA?}
+      mfa -->|Verified| callback
+      tok[Token] -. Verify .-> jwks[JWKS]
+    end
+    subgraph apis[Resource APIs]
+      gw[Gateway] --> b1[Billing] & b2[Profile]
+    end
+    spa -->|1. Start| login
+    login -->|2. Redirect| auth
+    callback -->|3. Exchange| tok
+    tok -->|4. Tokens| callback
+    callback -->|5. Set cookie| cookie
+    spa -->|6. API call| proxy
+    proxy -->|7. Bearer token| gw
+    refresh -->|Refresh grant| tok
+    gw -. 401 .-> refresh
+  `);
+  const layout = await layoutGraph(input, engine, { automatic: true, detail: true, aspectRatio: 1.8 });
+  assertLayout(layout);
+  // Verify every smooth edge endpoint stays attached to its source/target box (no double-shift aliasing).
+  const boxes = new Map<string, Box>([
+    ...layout.nodes.map(node => [node.node.id, node] as const),
+    ...layout.groups.map(group => [group.group.id, group] as const),
+  ]);
+  for (const route of layout.edges.filter(edge => edge.edge.stroke !== 'invisible')) {
+    const first = route.curves![0].start;
+    const last = route.curves!.at(-1)!.segments.at(-1)!.end;
+    const src = boxes.get(route.edge.source)!;
+    const dst = boxes.get(route.edge.target)!;
+    assert.ok(first.x >= src.x - 1 && first.x <= src.x + src.width + 1 && first.y >= src.y - 1 && first.y <= src.y + src.height + 1,
+      `${route.edge.id} start detached from ${route.edge.source}`);
+    assert.ok(last.x >= dst.x - 1 && last.x <= dst.x + dst.width + 1 && last.y >= dst.y - 1 && last.y <= dst.y + dst.height + 1,
+      `${route.edge.id} end detached from ${route.edge.target}`);
+    if (route.label) {
+      for (const group of layout.groups.filter(g => g.caption)) {
+        assert.equal(overlaps(route.label, group.caption!), false,
+          `Edge label "${route.edge.label}" must not cover group title "${group.group.label}"`);
+      }
+    }
+  }
+});
+
+test('mixed explicit subgraph directions stay honored when laid out adaptively', async () => {
+  const input = await graph(`flowchart TB
+    subgraph s1[Intake]
+      direction LR
+      a[One] --> b[Two] --> c[Three]
+    end
+    subgraph s2[Inspect]
+      direction RL
+      d[Four] --> e[Five] --> f[Six]
+    end
+    c --> f
+  `);
+  const layout = await layoutGraph(input, engine, { automatic: true, detail: true, aspectRatio: 1.8 });
+  assertLayout(layout);
+  const a = layout.nodes.find(node => node.node.id === 'a')!;
+  const c = layout.nodes.find(node => node.node.id === 'c')!;
+  const d = layout.nodes.find(node => node.node.id === 'd')!;
+  const f = layout.nodes.find(node => node.node.id === 'f')!;
+  assert.ok(a.x < c.x, 'LR subgraph retains left-to-right flow');
+  assert.ok(d.x > f.x, 'RL subgraph retains right-to-left flow');
+});

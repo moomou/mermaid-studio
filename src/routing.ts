@@ -371,7 +371,11 @@ export function routeConnections(layout: DiagramLayout, measure: MeasureText): v
     if (sourceNode) clipRoute(points, sourceNode, true);
     if (targetNode) clipRoute(points, targetNode, false);
     const edge: PositionedEdge = { edge: link.edge, paths: [points], sectionId: link.sourceSection, crossSection: true };
-    labelOnRoute(edge, blockedLabels, measure);
+    try {
+      labelOnRoute(edge, blockedLabels, measure);
+    } catch {
+      // Optional orthogonal label failed; the curve router places final edge labels.
+    }
     if (edge.label) {
       layout.width = Math.max(layout.width, edge.label.x + edge.label.width + 12);
       layout.height = Math.max(layout.height, edge.label.y + edge.label.height + 12);
@@ -380,5 +384,165 @@ export function routeConnections(layout: DiagramLayout, measure: MeasureText): v
     layout.edges.push(edge);
     router.reserve(points);
     blockedLabels.push(...lineBoxes(points, 2));
+  }
+}
+
+// Lightweight on-demand visibility grid router used as a clean obstacle-avoiding
+// fallback for any local or cross-section connection blocked by intervening nodes.
+export class GuideRouter {
+  private xs: number[];
+  private ys: number[];
+  private nx: number;
+  private size: number;
+  private obstacles: Obstacle[];
+  private traffic: Uint16Array;
+  private horizontal: Uint8Array;
+  private vertical: Uint8Array;
+  private search?: { distance: Float64Array; previous: Int32Array };
+
+  constructor(obstacles: Obstacle[], bounds: Box) {
+    this.obstacles = obstacles;
+    const minX = Math.floor(bounds.x - 44);
+    const maxX = Math.ceil(bounds.x + bounds.width + 44);
+    const minY = Math.floor(bounds.y - 44);
+    const maxY = Math.ceil(bounds.y + bounds.height + 44);
+    const spanX = Math.max(1, maxX - minX);
+    const spanY = Math.max(1, maxY - minY);
+    const step = Math.max(18, Math.ceil(Math.sqrt((spanX * spanY) / 36_000)));
+    const xs = new Set<number>([minX, minX + 18, maxX - 18, maxX]);
+    const ys = new Set<number>([minY, minY + 18, maxY - 18, maxY]);
+    for (let x = minX; x <= maxX; x += step) xs.add(x);
+    for (let y = minY; y <= maxY; y += step) ys.add(y);
+    for (const box of obstacles) {
+      xs.add(Math.floor(box.x)); xs.add(Math.ceil(box.x + box.width));
+      ys.add(Math.floor(box.y)); ys.add(Math.ceil(box.y + box.height));
+      xs.add(Math.floor(box.x - 10)); xs.add(Math.ceil(box.x + box.width + 10));
+      ys.add(Math.floor(box.y - 10)); ys.add(Math.ceil(box.y + box.height + 10));
+    }
+    this.xs = [...xs].filter(x => x >= minX && x <= maxX).sort((a, b) => a - b);
+    this.ys = [...ys].filter(y => y >= minY && y <= maxY).sort((a, b) => a - b);
+    // Keep grid bounded within 160,000 points.
+    while (this.xs.length * this.ys.length > 140_000) {
+      if (this.xs.length >= this.ys.length) this.xs = this.xs.filter((_, i) => i % 2 === 0 || i === this.xs.length - 1);
+      else this.ys = this.ys.filter((_, i) => i % 2 === 0 || i === this.ys.length - 1);
+    }
+    this.nx = this.xs.length;
+    this.size = this.nx * this.ys.length;
+    this.horizontal = new Uint8Array(this.size);
+    this.vertical = new Uint8Array(this.size);
+    this.traffic = new Uint16Array(this.size);
+  }
+
+  private buildMask(sourceId: string, targetId: string, pad: number): void {
+    this.horizontal.fill(0);
+    this.vertical.fill(0);
+    for (const raw of this.obstacles) {
+      if (raw.owner === sourceId || raw.owner === targetId) continue;
+      const box = pad ? expand(raw, pad) : raw;
+      const left = Math.max(0, lowerBound(this.xs, box.x, true) - 1);
+      const right = lowerBound(this.xs, box.x + box.width);
+      const top = Math.max(0, lowerBound(this.ys, box.y, true) - 1);
+      const bottom = lowerBound(this.ys, box.y + box.height);
+      for (let y = lowerBound(this.ys, box.y, true); y < bottom; y++) {
+        this.horizontal.fill(1, y * this.nx + left, y * this.nx + right);
+      }
+      for (let y = top; y < bottom; y++) {
+        this.vertical.fill(1, y * this.nx + lowerBound(this.xs, box.x, true), y * this.nx + right);
+      }
+    }
+  }
+
+  private nearestFree(target: Point, normal: Point, sourceId: string, targetId: string, pad: number): number {
+    const blocked = (point: Point): boolean => this.obstacles.some(raw => {
+      if (raw.owner === sourceId || raw.owner === targetId) return false;
+      const b = pad ? expand(raw, pad) : raw;
+      return point.x > b.x && point.x < b.x + b.width && point.y > b.y && point.y < b.y + b.height;
+    });
+    const xi = Math.max(0, Math.min(this.xs.length - 1, lowerBound(this.xs, target.x)));
+    const yi = Math.max(0, Math.min(this.ys.length - 1, lowerBound(this.ys, target.y)));
+    let best = -1;
+    let bestDist = Infinity;
+    for (let dy = -3; dy <= 3; dy++) {
+      const y = yi + dy;
+      if (y < 0 || y >= this.ys.length) continue;
+      for (let dx = -3; dx <= 3; dx++) {
+        const x = xi + dx;
+        if (x < 0 || x >= this.xs.length) continue;
+        const p = { x: this.xs[x], y: this.ys[y] };
+        const proj = (p.x - target.x) * normal.x + (p.y - target.y) * normal.y;
+        if (proj < -12) continue;
+        if (blocked(p)) continue;
+        const dist = Math.hypot(p.x - target.x, p.y - target.y) + (proj < 0 ? 40 : 0);
+        if (dist < bestDist) { bestDist = dist; best = y * this.nx + x; }
+      }
+    }
+    return best;
+  }
+
+  route(
+    startAnchor: Point, startNormal: Point,
+    endAnchor: Point, endNormal: Point,
+    sourceId: string, targetId: string,
+    pad = 3,
+  ): Point[] | undefined {
+    this.buildMask(sourceId, targetId, pad);
+    const startLead = { x: startAnchor.x + startNormal.x * 12, y: startAnchor.y + startNormal.y * 12 };
+    const endLead = { x: endAnchor.x + endNormal.x * 12, y: endAnchor.y + endNormal.y * 12 };
+    const first = this.nearestFree(startLead, startNormal, sourceId, targetId, pad);
+    const last = this.nearestFree(endLead, endNormal, sourceId, targetId, pad);
+    if (first < 0 || last < 0) return undefined;
+    const { distance, previous } = this.search ??= {
+      distance: new Float64Array(this.size * 2),
+      previous: new Int32Array(this.size * 2),
+    };
+    distance.fill(Infinity);
+    previous.fill(-1);
+    const point = (v: number): Point => ({ x: this.xs[v % this.nx], y: this.ys[Math.floor(v / this.nx)] });
+    const firstState = first * 2 + (Math.abs(startNormal.x) >= Math.abs(startNormal.y) ? 0 : 1);
+    const heap = new Heap();
+    distance[firstState] = 0;
+    heap.push({ state: firstState, cost: 0, priority: 0 });
+    const endGoal = point(last);
+    let item;
+    while ((item = heap.pop())) {
+      if (distance[item.state] !== item.cost) continue;
+      const vertex = item.state >>> 1;
+      if (vertex === last) {
+        const path: Point[] = [];
+        let state = item.state;
+        while (state >= 0) {
+          const step = state >>> 1;
+          path.push(point(step));
+          this.traffic[step] = Math.min(400, this.traffic[step] + 24);
+          state = previous[state];
+        }
+        path.reverse();
+        return simplify([startAnchor, ...path, endAnchor]);
+      }
+      const x = vertex % this.nx;
+      const y = Math.floor(vertex / this.nx);
+      const currentX = this.xs[x];
+      const currentY = this.ys[y];
+      for (let side = 0; side < 4; side++) {
+        let next = -1;
+        if (side === 0 && x > 0 && !this.horizontal[vertex - 1]) next = vertex - 1;
+        else if (side === 1 && x + 1 < this.nx && !this.horizontal[vertex]) next = vertex + 1;
+        else if (side === 2 && y > 0 && !this.vertical[vertex - this.nx]) next = vertex - this.nx;
+        else if (side === 3 && y + 1 < this.ys.length && !this.vertical[vertex]) next = vertex + this.nx;
+        if (next < 0) continue;
+        const nextX = this.xs[next % this.nx];
+        const nextY = this.ys[Math.floor(next / this.nx)];
+        const dx = nextX - currentX;
+        const dy = nextY - currentY;
+        const direction = dx ? 0 : 1;
+        const state = next * 2 + direction;
+        const cost = item.cost + Math.abs(dx) + Math.abs(dy) + (direction === item.state % 2 ? 0 : 32) + this.traffic[next];
+        if (cost >= distance[state]) continue;
+        distance[state] = cost;
+        previous[state] = item.state;
+        heap.push({ state, cost, priority: cost + Math.abs(nextX - endGoal.x) + Math.abs(nextY - endGoal.y) });
+      }
+    }
+    return undefined;
   }
 }

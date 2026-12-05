@@ -44,15 +44,32 @@ export function shapePort(box: Box, side: Side, node?: PositionedNode, offset = 
   return { point: advance(center, delta, 1), normal };
 }
 
+const clone = (point: Point): Point => ({ x: point.x, y: point.y });
+
 export function lineSegment(start: Point, end: Point): CurveSegment {
-  return { control1: mix(start, end, 1 / 3), control2: mix(start, end, 2 / 3), end };
+  return { control1: mix(start, end, 1 / 3), control2: mix(start, end, 2 / 3), end: clone(end) };
 }
 
 export function directCurve(start: Port, end: Port, handle?: number): CurvePath {
   const amount = handle ?? Math.max(20, Math.min(140, distance(start.point, end.point) * 0.4));
   return {
-    start: start.point,
-    segments: [{ control1: advance(start.point, start.normal, amount), control2: advance(end.point, end.normal, amount), end: end.point }],
+    start: clone(start.point),
+    segments: [{ control1: advance(start.point, start.normal, amount), control2: advance(end.point, end.normal, amount), end: clone(end.point) }],
+  };
+}
+
+export function viaCurve(start: Port, waypoint: Point, tangent: Point, end: Port, handleScale = 0.42): CurvePath {
+  const d1 = distance(start.point, waypoint);
+  const d2 = distance(waypoint, end.point);
+  const h1 = Math.max(16, Math.min(130, d1 * handleScale));
+  const h2 = Math.max(16, Math.min(130, d2 * handleScale));
+  const mid = clone(waypoint);
+  return {
+    start: clone(start.point),
+    segments: [
+      { control1: advance(start.point, start.normal, h1), control2: advance(mid, tangent, -h1), end: mid },
+      { control1: advance(mid, tangent, h2), control2: advance(end.point, end.normal, h2), end: clone(end.point) },
+    ],
   };
 }
 
@@ -147,10 +164,10 @@ export function smoothGuide(input: Point[], obstacles: Box[]): CurvePath {
       points.pop();
     }
     if (points.length && distance(points.at(-1)!, point) < 0.01) continue;
-    points.push(point);
+    points.push(clone(point));
   }
-  const path: CurvePath = { start: points[0], segments: [] };
-  let previous = points[0];
+  const path: CurvePath = { start: clone(points[0]), segments: [] };
+  let previous = clone(points[0]);
   for (let index = 1; index + 1 < points.length; index++) {
     const cornerAt = (fraction: number) => {
       const start = mix(points[index], points[index - 1], fraction);

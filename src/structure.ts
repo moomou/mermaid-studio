@@ -79,6 +79,31 @@ export function buildStructure(graph: FlowGraph, automatic = true): Structure {
 
     // Contract declared subgraphs first, then merge by weighted modularity.
     // Dotted feedback has low influence; disconnected components are never joined.
+    const groupsById = new Map(graph.groups.map(group => [group.id, group]));
+    const communityDirection = (community: Community): string | undefined => {
+      const explicit = new Set(community.atoms
+        .map(atom => groupsById.get(atom.id)?.direction)
+        .filter((dir): dir is NonNullable<typeof dir> => Boolean(dir && dir !== graph.direction)));
+      return explicit.size === 1 ? [...explicit][0] : explicit.size > 1 ? 'mixed' : undefined;
+    };
+    const solidCrossWeight = (left: Community, right: Community): number => {
+      const leftIds = new Set(left.atoms.flatMap(atom => atom.entities));
+      const rightIds = new Set(right.atoms.flatMap(atom => atom.entities));
+      let sum = 0;
+      for (const edge of graph.edges) {
+        if (edge.stroke === 'dotted' || edge.stroke === 'invisible') continue;
+        if ((leftIds.has(edge.source) && rightIds.has(edge.target))
+          || (rightIds.has(edge.source) && leftIds.has(edge.target))) sum++;
+      }
+      return sum;
+    };
+    const hasSolidOutside = (community: Community): boolean => {
+      const ids = new Set(community.atoms.flatMap(atom => atom.entities));
+      return graph.edges.some(edge => edge.stroke !== 'dotted' && edge.stroke !== 'invisible'
+        && (ids.has(edge.source) !== ids.has(edge.target)));
+    };
+    const isSingleUngrouped = (community: Community): boolean =>
+      community.atoms.length === 1 && community.atoms[0].mass === 1 && !groupIds.has(community.atoms[0].id);
     while (communities.length > target && totalWeight > 0) {
       let best: { a: number; b: number; score: number } | undefined;
       for (let a = 0; a < communities.length; a++) {
@@ -86,6 +111,15 @@ export function buildStructure(graph: FlowGraph, automatic = true): Structure {
           const left = communities[a];
           const right = communities[b];
           if ([...left.atoms, ...right.atoms].some(atom => independentFlows.has(atom.id))) continue;
+          const leftDir = communityDirection(left);
+          const rightDir = communityDirection(right);
+          // Keep declared subgraphs with a different explicit flow direction isolated
+          // so ELK's hierarchy handling does not flatten them into the parent direction.
+          if (leftDir || rightDir) continue;
+          // Do not pull multi-node or declared-subgraph communities backward over dotted
+          // feedback when either side has primary solid ties elsewhere.
+          if (!isSingleUngrouped(left) && !isSingleUngrouped(right)
+            && !solidCrossWeight(left, right) && (hasSolidOutside(left) || hasSolidOutside(right))) continue;
           let weight = 0;
           for (const x of left.atoms) for (const y of right.atoms) {
             weight += adjacency[atomIndex.get(x.id)!][atomIndex.get(y.id)!];
@@ -100,6 +134,46 @@ export function buildStructure(graph: FlowGraph, automatic = true): Structure {
       const right = communities[best.b];
       communities[best.a] = { atoms: [...left.atoms, ...right.atoms], volume: left.volume + right.volume };
       communities.splice(best.b, 1);
+    }
+
+    // Absorb connected ungrouped singleton nodes into their strongest compatible neighbor
+    // rather than leaving orphan 1-node sections that fragment flow and waste space.
+    let absorbed = true;
+    while (absorbed && communities.length > 1) {
+      absorbed = false;
+      for (let i = 0; i < communities.length; i++) {
+        const single = communities[i];
+        if (!isSingleUngrouped(single)) continue;
+        const singleId = single.atoms[0].id;
+        let bestTarget = -1;
+        let bestAffinity = 0;
+        for (let j = 0; j < communities.length; j++) {
+          if (j === i) continue;
+          const candidate = communities[j];
+          if (candidate.atoms.some(atom => independentFlows.has(atom.id))) continue;
+          if (communityDirection(candidate)) continue;
+          const candidateIds = new Set(candidate.atoms.flatMap(atom => atom.entities));
+          let affinity = 0;
+          for (const edge of graph.edges) {
+            if (edge.stroke === 'invisible') continue;
+            const connects = (edge.source === singleId && candidateIds.has(edge.target))
+              || (edge.target === singleId && candidateIds.has(edge.source));
+            if (!connects) continue;
+            affinity += edge.stroke === 'dotted' ? 1 : 4;
+          }
+          if (affinity > bestAffinity) { bestAffinity = affinity; bestTarget = j; }
+        }
+        if (bestTarget >= 0) {
+          const targetCommunity = communities[bestTarget];
+          communities[bestTarget] = {
+            atoms: [...targetCommunity.atoms, ...single.atoms],
+            volume: targetCommunity.volume + single.volume,
+          };
+          communities.splice(i, 1);
+          absorbed = true;
+          break;
+        }
+      }
     }
   } else {
     const ungrouped = communities.filter(community => !groupIds.has(community.atoms[0].id));
@@ -116,11 +190,34 @@ export function buildStructure(graph: FlowGraph, automatic = true): Structure {
   }
   const outgoing = new Map(communities.map(community => [community, new Set<Community>()]));
   const incoming = new Map(communities.map(community => [community, 0]));
+  const reaches = (start: Community, goal: Community): boolean => {
+    const stack = [start];
+    const seen = new Set<Community>();
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (current === goal) return true;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (const next of outgoing.get(current)!) stack.push(next);
+    }
+    return false;
+  };
   for (const edge of graph.edges) {
     if (edge.stroke === 'dotted' || edge.stroke === 'invisible' || edge.endMarker === 'none') continue;
     const source = communityByEntity.get(edge.source)!;
     const target = communityByEntity.get(edge.target)!;
     if (source !== target && !outgoing.get(source)!.has(target)) {
+      outgoing.get(source)!.add(target);
+      incoming.set(target, incoming.get(target)! + 1);
+    }
+  }
+  // Use dotted links as secondary topological ordering constraints when acyclic so
+  // dotted-only sinks stay downstream of their feeders instead of jumping ahead.
+  for (const edge of graph.edges) {
+    if (edge.stroke !== 'dotted' || edge.endMarker === 'none') continue;
+    const source = communityByEntity.get(edge.source)!;
+    const target = communityByEntity.get(edge.target)!;
+    if (source !== target && !outgoing.get(source)!.has(target) && !reaches(target, source)) {
       outgoing.get(source)!.add(target);
       incoming.set(target, incoming.get(target)! + 1);
     }
@@ -181,5 +278,5 @@ function sectionsLabel(singleGroup: boolean, automatic: boolean, count: number, 
   if (singleGroup) return anchor;
   if (!automatic) return 'Outside subgraphs';
   if (count === 1) return 'Main flow';
-  return anchor.split('\n')[0];
+  return anchor.replace(/\s*\n\s*/g, ' ').trim();
 }

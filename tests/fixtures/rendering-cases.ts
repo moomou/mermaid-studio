@@ -1,4 +1,5 @@
 import { examples } from '../../src/examples.ts';
+import { showcaseCases } from './showcase-cases.ts';
 
 export interface RenderingCase {
   id: string;
@@ -7,6 +8,7 @@ export interface RenderingCase {
 
 export const renderingCases: RenderingCase[] = [
   ...examples.map(({ id, source }) => ({ id, source })),
+  ...showcaseCases.map(({ id, source }) => ({ id, source })),
   ...['TB', 'BT', 'LR', 'RL'].map(direction => ({
     id: `chain-${direction.toLowerCase()}`,
     source: `flowchart ${direction}\n A[Start] --> B[Process] --> C[Finish]`,

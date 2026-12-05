@@ -8,7 +8,7 @@ import { approximateMeasure, EDGE_FONT_SIZE, EDGE_LINE_HEIGHT, NODE_FONT_SIZE, N
 import type { MeasureText } from './text.ts';
 import { routeConnections } from './routing.ts';
 import { forwardEdges, positionGroupCaptions, routeFlowConnections } from './flow-routing.ts';
-import { curveBounds, curveCost, curveIntersectsBox } from './curves.ts';
+import { curveBounds, curveCost, curveIntersectsBox, flattenCurve } from './curves.ts';
 
 export interface LayoutSettings {
   automatic: boolean;
@@ -79,7 +79,7 @@ function moveDrawing(layout: DiagramLayout, dx: number, dy: number): void {
     box.x += dx; box.y += dy;
   }
   for (const edge of layout.edges) {
-    for (const path of edge.paths) for (const point of path) { point.x += dx; point.y += dy; }
+    edge.paths = edge.paths.map(path => path.map(point => ({ x: point.x + dx, y: point.y + dy })));
     for (const curve of edge.curves ?? []) {
       curve.start = { x: curve.start.x + dx, y: curve.start.y + dy };
       for (const segment of curve.segments) for (const key of ['control1', 'control2', 'end'] as const) {
@@ -113,6 +113,18 @@ function encloseLocalConnections(layout: DiagramLayout): void {
     if (content.y < group.y + header) group.y = Math.min(group.y, content.y - header - 12);
     group.width = right - group.x;
     group.height = bottom - group.y;
+    if (group.caption) {
+      const wantLeft = Math.min(group.x, group.caption.x - 8);
+      const wantRight = Math.max(group.x + group.width, group.caption.x + group.caption.width + 8);
+      const proposed = { x: wantLeft, y: group.y, width: wantRight - wantLeft, height: group.height };
+      const hitsExternal = layout.nodes.some(node => !inside(node.node.id, group.group.id)
+        && proposed.x < node.x + node.width + 4 && proposed.x + proposed.width > node.x - 4
+        && proposed.y < node.y + node.height + 4 && proposed.y + proposed.height > node.y - 4);
+      if (!hitsExternal) {
+        group.x = proposed.x;
+        group.width = proposed.width;
+      }
+    }
   }
 }
 
@@ -217,13 +229,24 @@ export async function layoutGraph(
     failure = error;
   }
   if (structure.sections.length > 1) {
-    try {
-      const regions = await layoutSections(graph, engine, settings, structure);
-      // Extra reading regions must earn their added headings and cross-region wires.
-      if (!connected || layoutCost(regions, aspectRatio) < layoutCost(connected, aspectRatio) * 0.88) return regions;
-    } catch (error) {
-      if (!connected) throw error;
+    const hasHorizontalFlow = graph.direction === 'LR' || graph.direction === 'RL'
+      || graph.groups.some(group => group.direction === 'LR' || group.direction === 'RL');
+    const orientations: (boolean | undefined)[] = hasHorizontalFlow ? [true, false] : [undefined];
+    let bestRegions: DiagramLayout | undefined;
+    let bestRegionCost = Infinity;
+    for (const arrangeHorizontal of orientations) {
+      try {
+        const candidate = await layoutSections(graph, engine, settings, structure, arrangeHorizontal);
+        const cost = layoutCost(candidate, aspectRatio);
+        if (cost < bestRegionCost) { bestRegions = candidate; bestRegionCost = cost; }
+      } catch (error) {
+        if (!failure) failure = error;
+      }
     }
+    const hasMixedDirections = graph.groups.some(group => group.direction && group.direction !== graph.direction);
+    // Extra reading regions must earn their added headings and cross-region wires,
+    // unless declared subgraphs have explicit mixed directions that a single flat ELK run ignores.
+    if (bestRegions && (!connected || hasMixedDirections || bestRegionCost < layoutCost(connected, aspectRatio) * 0.88)) return bestRegions;
   }
   if (!connected) throw failure;
   return connected;
@@ -231,11 +254,33 @@ export async function layoutGraph(
 
 function layoutCost(layout: DiagramLayout, aspectRatio: number): number {
   let length = 0;
+  let detour = 0;
+  let backJump = 0;
   let bends = 0;
+  let crossCount = 0;
+  const lr = layout.graph.direction === 'LR';
+  const rl = layout.graph.direction === 'RL';
   const visible = layout.edges.filter(edge => edge.edge.stroke !== 'invisible');
   for (const edge of visible) {
+    if (edge.crossSection) crossCount++;
     if (edge.curves) {
-      length += edge.curves.reduce((sum, path) => sum + curveCost(path), 0);
+      for (const path of edge.curves) {
+        const pts = flattenCurve(path, 2);
+        let arc = 0;
+        for (let i = 1; i < pts.length; i++) arc += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+        const end = path.segments.at(-1)?.end ?? path.start;
+        const chord = Math.hypot(end.x - path.start.x, end.y - path.start.y);
+        const excess = Math.max(0, arc - chord * 1.45 - 80);
+        // Cap per-edge sharpness contribution so one tight rounded corner cannot override viewport legibility.
+        length += Math.min(arc * 2.5 + 300, curveCost(path));
+        detour += excess;
+        // Penalize long backwards forward-flow row jumps in LR/RL stacked layouts so
+        // moderate LR pipelines preserve linear left-to-right flow unless truly over-wide.
+        if (edge.crossSection && edge.edge.stroke !== 'dotted') {
+          const reverseX = lr ? path.start.x - end.x : rl ? end.x - path.start.x : 0;
+          if (reverseX > 120) backJump += reverseX;
+        }
+      }
     } else for (const path of edge.paths) {
       bends += Math.max(0, path.length - 2);
       path.slice(1).forEach((point, index) => {
@@ -243,8 +288,10 @@ function layoutCost(layout: DiagramLayout, aspectRatio: number): number {
       });
     }
   }
-  return Math.max(layout.width / aspectRatio, layout.height) + Math.sqrt(layout.width * layout.height) * 0.15
-    + (length * 0.1 + bends * 8) / Math.max(1, visible.length);
+  const count = Math.max(1, visible.length);
+  return Math.max(layout.width / aspectRatio, layout.height) + Math.sqrt(layout.width * layout.height) * 0.06
+    + (length * 0.1 + detour * 0.18 + backJump * 0.35 + bends * 8) / count
+    + crossCount * 4;
 }
 
 async function layoutSections(
@@ -252,6 +299,7 @@ async function layoutSections(
   engine: Pick<ELK, 'layout'>,
   settings: LayoutSettings,
   structure: Structure,
+  forceHorizontal?: boolean,
 ): Promise<DiagramLayout> {
   const measure = settings.measure ?? approximateMeasure;
   const guided = structure.sections.length > 1;
@@ -285,12 +333,13 @@ async function layoutSections(
       'elk.edgeRouting': 'POLYLINE',
       'elk.hierarchyHandling': 'INCLUDE_CHILDREN',
       'elk.padding': '[top=8,left=12,bottom=12,right=12]',
-      'elk.spacing.nodeNode': '22',
-      'elk.layered.spacing.nodeNodeBetweenLayers': '32',
+      'elk.spacing.nodeNode': vertical ? '22' : '34',
+      'elk.layered.spacing.nodeNodeBetweenLayers': vertical ? '34' : '46',
       'elk.layered.spacing.edgeNodeBetweenLayers': '8',
       'elk.spacing.edgeNode': '10',
       'elk.spacing.edgeEdge': '9',
       'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+      'elk.layered.considerModelOrder.crossingCounterNodeInfluence': '0.02',
       'elk.layered.crossingMinimization.forceNodeModelOrder': 'false',
       'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
       'elk.layered.nodePlacement.favorStraightEdges': 'false',
@@ -332,10 +381,15 @@ async function layoutSections(
       if (!container?.children) throw new Error(`Cannot place "${id}" inside its declared subgraph.`);
       container.children.push(elkEntities.get(id)!);
     }
+    const solidIncoming = new Set(graph.edges
+      .filter(edge => edge.stroke !== 'dotted' && edge.stroke !== 'invisible' && backbone.has(edge.id))
+      .map(edge => edge.target));
     const localEdges = graph.edges.filter(edge =>
       structure.sectionByEntity.get(edge.source) === section.id
       && structure.sectionByEntity.get(edge.target) === section.id
-      && (backbone.has(edge.id) || edge.stroke === 'invisible'));
+      && (backbone.has(edge.id) || edge.stroke === 'invisible')
+      // Do not let dotted secondary links push an already solid-anchored node into a later rank.
+      && !(edge.stroke === 'dotted' && solidIncoming.has(edge.target)));
     for (const edge of localEdges) {
       const source = elkEntities.get(edge.source)!;
       const target = elkEntities.get(edge.target)!;
@@ -349,7 +403,7 @@ async function layoutSections(
       const targetAncestors = new Set(ancestorIds(edge.target));
       const common = sourceAncestors.find(id => targetAncestors.has(id));
       const container = common ? elkEntities.get(common)! : root;
-      const lines = wrapText(edge.label, 160, EDGE_FONT_SIZE, measure);
+      const lines = wrapText(edge.label, vertical ? 160 : 120, EDGE_FONT_SIZE, measure);
       edgeLines.set(edge.id, lines);
       const elkEdge: ElkExtendedEdge = {
         id: edge.id,
@@ -373,14 +427,15 @@ async function layoutSections(
         return !edge.label ? 0 : vertical ? lines.length * EDGE_LINE_HEIGHT + 6
           : Math.max(...lines.map(line => measure(line, EDGE_FONT_SIZE))) + 10;
       };
+      const baseLayerGap = vertical ? 34 : 46;
       const reserve = (sources: string[], targets: string[], extent: number) => {
         // Layout-only spacers reserve a curve corridor without stretching unrelated ranks.
         const id = `space:${section.id}:${scaffold++}`;
-        const size = Math.max(1, extent - 64);
+        const size = Math.max(1, extent - baseLayerGap * 2);
         container.children!.push({ id, width: vertical ? 1 : size, height: vertical ? size : 1 });
         for (const source of new Set(sources)) container.edges!.push({ id: `${id}:in:${source}`, sources: [source], targets: [id] });
         for (const target of new Set(targets)) container.edges!.push({ id: `${id}:out:${target}`, sources: [id], targets: [target] });
-        container.layoutOptions = { ...container.layoutOptions, 'elk.layered.spacing.nodeNodeBetweenLayers': '32' };
+        container.layoutOptions = { ...container.layoutOptions, 'elk.layered.spacing.nodeNodeBetweenLayers': String(baseLayerGap) };
       };
       const fanned = new Set<string>();
       for (const endpoint of ['sources', 'targets'] as const) {
@@ -392,17 +447,38 @@ async function layoutSections(
         }
         for (const members of families.values()) {
           if (members.length < 2 || (members.length === 2 && !members.some(edge => edges.get(edge.id)!.label))) continue;
-          members.forEach(edge => fanned.add(edge.id));
           const label = Math.max(...members.map(edge => annotation(edge.id)));
           const leafFan = endpoint === 'sources' && members.length > 2 && members.every(edge => {
             const original = edges.get(edge.id)!;
             return nodes.has(original.target) && !graph.edges.some(other => other.source === original.target
               || (other.target === original.target && other.source !== original.source));
           });
-          const extent = leafFan ? Math.max(80, label + 48)
-            : members.length > 2 ? Math.min(512, 48 + members.length * NODE_FONT_SIZE * 2 + label) : Math.max(64, label + 32);
-          reserve(members.flatMap(edge => edge.sources), members.flatMap(edge => edge.targets), extent);
-          if (leafFan) {
+          const sourceLeafFan = endpoint === 'targets' && members.length > 2 && members.every(edge => {
+            const original = edges.get(edge.id)!;
+            return nodes.has(original.source) && !graph.edges.some(other => other.target === original.source
+              || (other.source === original.source && other.target !== original.target));
+          });
+          // Subgraph headers and padding already create natural space between ranks across boundaries.
+          const crossesGroup = members.some(edge => {
+            const orig = edges.get(edge.id)!;
+            return parents.get(orig.source) !== parents.get(orig.target);
+          });
+          const freeBorderGap = crossesGroup ? (vertical ? 40 : 24) : 0;
+          // Skip redundant spacers when the natural layer gap plus boundary padding already fits cleanly.
+          if (!vertical && label <= baseLayerGap && (members.length === 2 || (members.length <= 3 && label === 0 && crossesGroup))) continue;
+          members.forEach(edge => fanned.add(edge.id));
+          const extent = leafFan || sourceLeafFan
+            ? Math.min(vertical ? 100 : 118, Math.max(vertical ? 64 : 88, label + (vertical ? 26 : 24)))
+            : members.length > 2
+              ? Math.min(vertical ? 100 : 120, Math.max(vertical ? 66 : 90, label + (vertical ? 24 : 22) + (members.length - 2) * 3))
+              : Math.min(vertical ? 96 : 112, Math.max(vertical ? 64 : 88, label + 20));
+          const needed = extent - freeBorderGap;
+          if (needed > baseLayerGap + 4) {
+            reserve(members.flatMap(edge => edge.sources), members.flatMap(edge => edge.targets), needed);
+          } else if (leafFan || sourceLeafFan) {
+            container.layoutOptions = { ...container.layoutOptions, 'elk.layered.crossingMinimization.forceNodeModelOrder': 'true' };
+          }
+          if ((leafFan || sourceLeafFan) && needed > baseLayerGap + 4) {
             const replaced = new Set(members.map(edge => edge.id));
             container.edges = container.edges!.filter(edge => !replaced.has(edge.id));
             container.layoutOptions = { ...container.layoutOptions, 'elk.layered.crossingMinimization.forceNodeModelOrder': 'true' };
@@ -411,8 +487,14 @@ async function layoutSections(
       }
       for (const edge of actual) {
         const original = edges.get(edge.id)!;
-        if (!fanned.has(edge.id) && (original.label || original.length > 1)) {
-          reserve(edge.sources, edge.targets, Math.max(64, annotation(edge.id) + 32, original.length * 32));
+        if (fanned.has(edge.id)) continue;
+        const ann = annotation(edge.id);
+        const freeBorderGap = parents.get(original.source) !== parents.get(original.target) ? (vertical ? 32 : 20) : 0;
+        if (original.length > 1 || (original.label && (vertical || ann > baseLayerGap))) {
+          const extent = (vertical
+            ? Math.max(66, ann + 22, original.length * 32)
+            : Math.min(116, Math.max(88, ann + 16, original.length * 36))) - freeBorderGap;
+          if (extent > baseLayerGap + 4) reserve(edge.sources, edge.targets, extent);
         }
       }
     }
@@ -420,13 +502,13 @@ async function layoutSections(
     localLayouts.push({ section, root: laidOut, lifted });
   }
 
-  const horizontal = localLayouts.filter(local => {
+  const horizontal = forceHorizontal ?? localLayouts.filter(local => {
     const direction = (local.lifted && groups.get(local.lifted)?.direction) || graph.direction;
     return direction === 'LR' || direction === 'RL';
   }).length <= localLayouts.length / 2;
   const outerPadding = guided ? 36 : 16;
   const titled = graph.title !== 'Untitled diagram';
-  const minimumWidth = guided ? 256 : titled ? Math.min(320, measure(graph.title, 20)) : 0;
+  const minimumWidth = guided ? 220 : titled ? Math.min(320, measure(graph.title, 20)) : 0;
   const sectionIndex = new Map(structure.sections.map((section, index) => [section.id, index]));
   const gaps = structure.sections.map((_, index) => {
     const crossing = structure.crossLinks.filter(link => {
@@ -434,11 +516,17 @@ async function layoutSections(
       const b = sectionIndex.get(link.targetSection)!;
       return Math.min(a, b) <= index && Math.max(a, b) > index;
     }).length;
-    const annotationWidth = Math.max(0, ...graph.edges.filter(edge => edge.label
+    const crossLabels = graph.edges.filter(edge => edge.label
       && (structure.sectionByEntity.get(edge.source) === structure.sections[index].id
-        || structure.sectionByEntity.get(edge.target) === structure.sections[index].id))
-      .map(edge => Math.max(...wrapText(edge.label, 160, EDGE_FONT_SIZE, measure).map(line => measure(line, EDGE_FONT_SIZE))) + 10));
-    return Math.max(64, 32 + crossing * 18, annotationWidth + 48);
+        || structure.sectionByEntity.get(edge.target) === structure.sections[index].id));
+    if (!horizontal) {
+      const annotationHeight = Math.max(0, ...crossLabels
+        .map(edge => wrapText(edge.label, 140, EDGE_FONT_SIZE, measure).length * EDGE_LINE_HEIGHT + 6));
+      return Math.min(112, Math.max(56, 36 + crossing * 10, annotationHeight + 34));
+    }
+    const annotationWidth = Math.max(0, ...crossLabels
+      .map(edge => Math.max(...wrapText(edge.label, 140, EDGE_FONT_SIZE, measure).map(line => measure(line, EDGE_FONT_SIZE))) + 10));
+    return Math.min(168, Math.max(60, 32 + crossing * 16, annotationWidth + 28));
   });
   const widths = localLayouts.map(local => Math.max(minimumWidth, number(local.root.width, 'section width')));
   const maxWidth = Math.max(...widths);
@@ -447,16 +535,25 @@ async function layoutSections(
   result.titleLines = titled ? wrapText(graph.title, diagramWidth - 32, 20, measure) : [];
   let titleHeight = result.titleLines.length ? 16 + result.titleLines.length * 24 : 0;
   let cursor = outerPadding + (horizontal ? 0 : titleHeight);
-  const sectionTitles = localLayouts.map(({ section, lifted }, index) => guided
-    ? wrapText(section.label, widths[index] - 54, 13, measure)
-    : lifted ? wrapText(groups.get(lifted)!.label, widths[index] - 24, 16, measure) : []);
-  const headerHeight = guided ? Math.max(42, ...sectionTitles.map(lines => 20 + lines.length * 17))
-    : sectionTitles[0].length ? 16 + sectionTitles[0].length * 19 : 0;
-  const maxHeight = Math.max(...localLayouts.map(local => number(local.root.height, 'section height')));
+  const sectionTitles = localLayouts.map(({ section, lifted }, index) => {
+    if (lifted) return wrapText(groups.get(lifted)!.label, widths[index] - 24, 16, measure);
+    if (!guided) return [];
+    // When declared subgraphs already frame and title this region, avoid slapping
+    // a redundant or mismatched inferred heading above them.
+    if (section.groupIds.length > 0) return [];
+    return wrapText(section.label, widths[index] - 54, 13, measure);
+  });
+  const sectionHeaderHeights = localLayouts.map(({ lifted }, index) => {
+    const lines = sectionTitles[index];
+    if (!lines.length) return 0;
+    return lifted ? 16 + lines.length * 19 : Math.max(36, 18 + lines.length * 17);
+  });
+  const maxHeight = Math.max(...localLayouts.map((local, index) => number(local.root.height, 'section height') + sectionHeaderHeights[index]));
   const coordinateById = new Map<string, Box>();
   const pendingEdges: { edge: ElkExtendedEdge; origin: { x: number; y: number }; sectionId: string }[] = [];
   localLayouts.forEach(({ section, root, lifted }, index) => {
-    const width = horizontal ? widths[index] : maxWidth;
+    const headerHeight = sectionHeaderHeights[index];
+    const width = horizontal || lifted ? widths[index] : maxWidth;
     const height = number(root.height, 'section height') + headerHeight;
     const card: PositionedSection = {
       section, lines: sectionTitles[index], headerHeight,
@@ -512,7 +609,7 @@ async function layoutSections(
     result.edges.push(positioned);
   }
   result.width = horizontal ? cursor - gaps.at(-1)! + outerPadding : maxWidth + 2 * outerPadding;
-  result.height = horizontal ? titleHeight + maxHeight + headerHeight + 2 * outerPadding : cursor - gaps.at(-1)! + outerPadding;
+  result.height = horizontal ? titleHeight + maxHeight + 2 * outerPadding : cursor - gaps.at(-1)! + outerPadding;
   const completed: { mini: DiagramLayout; bounds: Box; border: boolean; width: number; height: number }[] = [];
   for (const card of result.sections) {
     const nodeIds = new Set(card.section.nodeIds);
@@ -542,6 +639,7 @@ async function layoutSections(
       encloseLocalConnections(mini);
     }
     positionGroupCaptions(mini, measure, backbone);
+    encloseLocalConnections(mini);
     const bounds = drawingBounds(mini);
     const border = mini.groups.some(group => group.depth < 0);
     completed.push({
@@ -557,18 +655,52 @@ async function layoutSections(
   titleHeight = result.titleLines.length ? 16 + result.titleLines.length * 24 : 0;
   cursor = outerPadding + (horizontal ? 0 : titleHeight);
   result.edges = [];
+  const placedCenterX = new Map<string, number>();
   for (const [index, item] of completed.entries()) {
     const card = item.mini.sections[0];
-    card.x = horizontal ? cursor : outerPadding;
+    let cardX = horizontal ? cursor : outerPadding;
+    if (!horizontal && item.width < finalMaxWidth - 20 && index > 0) {
+      // Align narrower stacked sections beneath their connected upstream endpoints to
+      // minimize long horizontal sweeps and cross-section wire crossings.
+      const localCenterX = new Map<string, number>([
+        ...item.mini.nodes.map(node => [node.node.id, node.x + node.width / 2 - item.bounds.x] as const),
+        ...item.mini.groups.map(group => [group.group.id, group.x + group.width / 2 - item.bounds.x] as const),
+      ]);
+      const targets: number[] = [];
+      for (const edge of graph.edges) {
+        if (edge.stroke === 'invisible') continue;
+        const srcLocal = localCenterX.get(edge.source);
+        const dstLocal = localCenterX.get(edge.target);
+        const srcPlaced = placedCenterX.get(edge.source);
+        const dstPlaced = placedCenterX.get(edge.target);
+        if (dstLocal !== undefined && srcPlaced !== undefined) {
+          const weight = edge.stroke === 'dotted' ? 1 : 3;
+          for (let w = 0; w < weight; w++) targets.push(srcPlaced - dstLocal - (item.border ? 0 : 12));
+        } else if (srcLocal !== undefined && dstPlaced !== undefined) {
+          const weight = edge.stroke === 'dotted' ? 1 : 2;
+          for (let w = 0; w < weight; w++) targets.push(dstPlaced - srcLocal - (item.border ? 0 : 12));
+        }
+      }
+      if (targets.length) {
+        const avg = targets.reduce((a, b) => a + b, 0) / targets.length;
+        cardX = Math.max(outerPadding, Math.min(outerPadding + finalMaxWidth - item.width, avg));
+      }
+    }
+    card.x = cardX;
     card.y = horizontal ? outerPadding + titleHeight : cursor;
-    card.width = horizontal ? item.width : finalMaxWidth;
+    // Fit each section boundary to its own content width instead of stretching into empty voids.
+    card.width = item.width;
     card.height = item.height;
-    const left = card.x + (card.width - item.width) / 2 + (item.border ? 0 : 12);
+    const left = horizontal
+      ? card.x + (card.width - item.width) / 2 + (item.border ? 0 : 12)
+      : card.x + (item.border ? 0 : 12);
     const top = card.y + (item.border ? 0 : card.headerHeight + 12);
     moveDrawing(item.mini, left - item.bounds.x, top - item.bounds.y);
     for (const group of item.mini.groups.filter(group => group.depth < 0)) {
       group.x = card.x; group.y = card.y; group.width = card.width; group.height = card.height;
     }
+    for (const node of item.mini.nodes) placedCenterX.set(node.node.id, node.x + node.width / 2);
+    for (const group of item.mini.groups) placedCenterX.set(group.group.id, group.x + group.width / 2);
     result.edges.push(...item.mini.edges);
     cursor += (horizontal ? card.width : card.height) + gaps[index];
   }

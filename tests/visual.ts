@@ -28,6 +28,7 @@ interface Comparison {
 declare global {
   interface Window {
     renderComparisons: (ids: string[]) => Promise<Comparison[]>;
+    renderShowcase: (id: string, title?: string) => Promise<Comparison>;
     comparisonResults: Comparison[];
   }
 }
@@ -69,6 +70,7 @@ function panel(parent: HTMLElement, name: string, svg: SVGSVGElement): PanelMetr
 }
 
 window.renderComparisons = async ids => {
+  document.body.classList.remove('showcase');
   main.replaceChildren();
   const results: Comparison[] = [];
   for (const id of ids) {
@@ -113,6 +115,42 @@ window.renderComparisons = async ids => {
   }
   window.comparisonResults = results;
   return results;
+};
+
+window.renderShowcase = async (id, title) => {
+  document.body.classList.add('showcase');
+  main.replaceChildren();
+  const example = renderingCases.find(item => item.id === id);
+  if (!example) throw new Error(`Unknown comparison case: ${id}`);
+  const article = document.createElement('article');
+  const heading = document.createElement('h2');
+  heading.textContent = title ? `${title} — Standard Mermaid vs. Mermaid Studio` : id;
+  const pair = document.createElement('div');
+  pair.className = 'pair';
+  article.append(heading, pair);
+  main.append(article);
+  const result: Comparison = { id };
+  const markup = await renderNative(example.source, mount);
+  const template = document.createElement('template');
+  template.innerHTML = markup;
+  const native = template.content.querySelector('svg')!;
+  const graph = await parseSource(example.source);
+  native.style.backgroundColor = graph.background;
+  result.native = panel(pair, 'Standard Mermaid', native);
+  let studio: SVGSVGElement;
+  let routing: RouteMetrics | undefined;
+  if (graph.kind === 'flowchart') {
+    const layout = await layoutGraph(graph, engine, {
+      automatic: true, detail: true, measure, aspectRatio: (pair.clientWidth / 2 - 24) / 566,
+    });
+    routing = curveMetrics(layout.edges.filter(edge => edge.edge.stroke !== 'invisible').flatMap(edge => edge.curves ?? []));
+    studio = renderDiagram(layout, () => {});
+  } else {
+    studio = native.cloneNode(true) as SVGSVGElement;
+  }
+  result.studio = { ...panel(pair, graph.kind === 'flowchart' ? 'Mermaid Studio' : 'Mermaid Studio (native)', studio), routing };
+  window.comparisonResults = [result];
+  return result;
 };
 
 window.addEventListener('pagehide', () => engine.terminateWorker());

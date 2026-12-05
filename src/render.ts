@@ -134,19 +134,28 @@ export function renderDiagram(layout: DiagramLayout, select: (selection: Selecti
   }, line)));
   const captions = element('g', { 'pointer-events': 'none', 'aria-hidden': 'true' });
 
+  const defaultGroupFill = (depth: number): string => {
+    if (paper !== '#fff' && paper !== '#ffffff') return 'none';
+    return depth % 2 === 0 ? '#f6f8f7' : '#edf2f0';
+  };
+
   for (const region of layout.sections) {
     const declared = layout.groups.find(group => group.sectionId === region.section.id && group.depth === -1);
     const group = element('g', { class: 'section', 'data-section': region.section.id });
     if (declared) group.append(rectangle(region, {
-      rx: 9, 'stroke-dasharray': '6 6',
-      ...paintAttributes(declared.group.paint, { fill: 'none', stroke: '#adbcb0' }),
+      rx: 9,
+      ...paintAttributes(declared.group.paint, { fill: defaultGroupFill(0), stroke: '#93a79e' }),
+      ...(!declared.group.paint.strokeWidth ? { 'stroke-width': 1.2 } : {}),
     }));
-    const guided = layout.sections.length > 1;
+    const guided = layout.sections.length > 1 && !declared && region.lines.length > 0;
+    if (guided) group.append(rectangle(region, {
+      rx: 9, fill: 'none', stroke: '#d4dfda', 'stroke-width': 1, 'stroke-dasharray': '5 4',
+    }));
     if (guided) group.append(element('text', { x: region.x + 12, y: region.y + 25, 'font-size': 11, fill: '#667771' }, String(region.section.index + 1).padStart(2, '0')));
     region.lines.forEach((line, index) => group.append(element('text', {
       x: region.x + (guided ? 37 : 12), y: region.y + 25 + index * (guided ? 17 : 19),
       class: guided ? 'section-title' : 'group-label',
-      ...(!guided && declared?.group.paint.color ? { style: `fill:${declared.group.paint.color}` } : {}),
+      ...(declared?.group.paint.color ? { style: `fill:${declared.group.paint.color}` } : {}),
     }, line)));
     if (declared) {
       group.dataset.entity = declared.group.id;
@@ -159,12 +168,16 @@ export function renderDiagram(layout: DiagramLayout, select: (selection: Selecti
   for (const box of [...layout.groups].sort((a, b) => a.depth - b.depth)) {
     if (box.depth === -1) continue;
     const group = element('g', { class: 'group', 'data-entity': box.group.id, 'data-section': box.sectionId });
-    const paint = paintAttributes(box.group.paint, { fill: 'none', stroke: '#aeb9ae' });
-    group.append(rectangle(box, { rx: 9, 'stroke-dasharray': '6 6', ...paint }));
-    if (box.caption) captions.append(rectangle(box.caption, { fill: paint.fill === 'none' ? paper : paint.fill }));
+    const paint = paintAttributes(box.group.paint, { fill: defaultGroupFill(box.depth), stroke: '#93a79e' });
+    group.append(rectangle(box, {
+      rx: 9, ...paint,
+      ...(!box.group.paint.strokeWidth ? { 'stroke-width': 1.15 } : {}),
+    }));
+    const captionBg = paint.fill === 'none' ? paper : String(paint.fill);
+    if (box.caption) captions.append(rectangle(box.caption, { fill: captionBg }));
     box.lines.forEach((line, index) => captions.append(element('text', {
       x: box.caption ? box.caption.x + 2 : box.x + 10, y: box.y + 24 + index * 19, class: 'group-label',
-      style: `stroke:${paint.fill === 'none' ? paper : paint.fill};${box.group.paint.color ? `fill:${box.group.paint.color}` : ''}`,
+      style: `stroke:${captionBg};${box.group.paint.color ? `fill:${box.group.paint.color}` : ''}`,
     }, line)));
     group.append(element('title', {}, `Declared subgraph: ${box.group.label}`));
     interactive(group, `Subgraph: ${box.group.label}`, () => select({ kind: 'group', id: box.group.id }));

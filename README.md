@@ -10,6 +10,31 @@ or numbered-reference lookups. Natural node sizes, consistent text, source
 colors, light reading-region headings, and quieter secondary connections keep
 the presentation close to a conventional diagram.
 
+## Side-by-Side Comparisons
+
+Every comparison renders **identical Mermaid source** in equal side-by-side
+panels (left: **Standard Mermaid**, right: **Mermaid Studio**). Regenerate the
+full showcase with `npm run compare`; see [comparisons/README.md](comparisons/README.md)
+for all generated diagrams and metrics.
+
+### Production Deployment Flow
+![KidsMealToys deployment: Standard Mermaid vs. Mermaid Studio](comparisons/deployment.png)
+
+### OAuth2 / OIDC with Backend-for-Frontend
+![OAuth2 / OIDC with BFF: Standard Mermaid vs. Mermaid Studio](comparisons/oauth2-oidc-bff.png)
+
+### Optimizing Compiler & Diagnostics Pipeline
+![Compiler pipeline: Standard Mermaid vs. Mermaid Studio](comparisons/compiler-pipeline-diagnostics.png)
+
+### Multi-Producer Multi-Consumer Event Broker
+![Event broker: Standard Mermaid vs. Mermaid Studio](comparisons/event-broker-fanout-fanin.png)
+
+### Kubernetes Production Request Lifecycle
+![Kubernetes request lifecycle: Standard Mermaid vs. Mermaid Studio](comparisons/k8s-request-lifecycle.png)
+
+### Mixed-Direction Subgraphs
+![Mixed-direction subgraphs: Standard Mermaid vs. Mermaid Studio](comparisons/mixed-direction-subgraphs.png)
+
 ## Run
 
 Use Node.js 22.18 or newer:
@@ -139,19 +164,21 @@ prove an aesthetic or comprehension improvement.
 The sample is in `src/examples.ts`; use **Source > Save .mmd** for the exact
 source currently being rendered.
 
-The repeatable comparison corpus contains 40 cases: all four flow directions,
+The repeatable comparison corpus contains 46 cases: all four flow directions,
 simple branches, cycles, self-loops, parallel edges, disconnected components,
 hubs, dense layers, nested groups, group endpoints, long labels, Chinese labels,
-styles, and nine native-rendering cases. Run the dev server and open
+styles, six complex multi-subgraph system architectures, and nine native-rendering cases. Run the dev server and open
 `http://127.0.0.1:4381/tests/visual.html` for side-by-side standard Mermaid and
 Studio rendering from identical source. The gallery deliberately uses equal
 panel sizes; fitted node-label size is supporting evidence, not an aesthetic
 score or a claim that every possible diagram is better.
 
-With `agent-browser` installed, capture all comparisons and check actual uploads,
+With `agent-browser` installed, regenerate the committed side-by-side showcase in
+`comparisons/`, or capture the full 46-case gallery and check actual uploads,
 exports, fallback, persistence, and mobile behavior:
 
 ```sh
+npm run compare
 node --experimental-strip-types tests/compare-rendering.mjs http://127.0.0.1:4381 /tmp/mermaid-comparisons
 node --experimental-strip-types tests/check-paste.mjs http://127.0.0.1:4381 /tmp/mermaid-paste-check
 node tests/check-ui.mjs http://127.0.0.1:4381 /tmp/mermaid-ui-check
