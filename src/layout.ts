@@ -8,7 +8,7 @@ import { approximateMeasure, EDGE_FONT_SIZE, EDGE_LINE_HEIGHT, NODE_FONT_SIZE, N
 import type { MeasureText } from './text.ts';
 import { routeConnections } from './routing.ts';
 import { forwardEdges, positionGroupCaptions, routeFlowConnections } from './flow-routing.ts';
-import { curveBounds, curveCost, curveIntersectsBox, flattenCurve } from './curves.ts';
+import { curveBounds, curveCost, curveIntersectsBox, curvesCross, flattenCurve, sampleCurve, sampleIntersectsBox } from './curves.ts';
 
 export interface LayoutSettings {
   automatic: boolean;
@@ -245,11 +245,34 @@ export async function layoutGraph(
     }
     const hasMixedDirections = graph.groups.some(group => group.direction && group.direction !== graph.direction);
     // Extra reading regions must earn their added headings and cross-region wires,
-    // unless declared subgraphs have explicit mixed directions that a single flat ELK run ignores.
-    if (bestRegions && (!connected || hasMixedDirections || bestRegionCost < layoutCost(connected, aspectRatio) * 0.88)) return bestRegions;
+    // unless declared subgraphs have explicit mixed directions or regions substantially
+    // reduce solid edge crossings without worsening overall layout cost.
+    const connectedCost = connected ? layoutCost(connected, aspectRatio) : Infinity;
+    const untangles = Boolean(connected && bestRegions && graph.groups.length > 0
+      && solidCrossings(bestRegions) + 3 <= solidCrossings(connected)
+      && solidCrossings(bestRegions) <= solidCrossings(connected) * 0.65
+      && bestRegionCost < connectedCost * 0.98);
+    if (bestRegions && (!connected || hasMixedDirections || untangles || bestRegionCost < connectedCost * 0.88)) return bestRegions;
   }
   if (!connected) throw failure;
   return connected;
+}
+
+function solidCrossings(layout: DiagramLayout): number {
+  const samples = layout.edges
+    .filter(edge => edge.edge.stroke !== 'invisible' && edge.edge.stroke !== 'dotted' && edge.curves?.length)
+    .map(edge => ({ edge: edge.edge, sample: sampleCurve(edge.curves![0], 3) }));
+  let count = 0;
+  for (let i = 0; i < samples.length; i++) {
+    for (let j = i + 1; j < samples.length; j++) {
+      const a = samples[i];
+      const b = samples[j];
+      const shareEndpoint = a.edge.source === b.edge.source || a.edge.source === b.edge.target
+        || a.edge.target === b.edge.source || a.edge.target === b.edge.target;
+      if (curvesCross(a.sample, b.sample, shareEndpoint)) count++;
+    }
+  }
+  return count;
 }
 
 function layoutCost(layout: DiagramLayout, aspectRatio: number): number {
@@ -289,9 +312,39 @@ function layoutCost(layout: DiagramLayout, aspectRatio: number): number {
     }
   }
   const count = Math.max(1, visible.length);
+  const samples = visible
+    .filter(edge => edge.curves?.length)
+    .map(edge => ({ edge: edge.edge, sample: sampleCurve(edge.curves![0], 3) }));
+  let crossingWeight = 0;
+  for (let i = 0; i < samples.length; i++) {
+    for (let j = i + 1; j < samples.length; j++) {
+      const a = samples[i];
+      const b = samples[j];
+      const shareEndpoint = a.edge.source === b.edge.source || a.edge.source === b.edge.target
+        || a.edge.target === b.edge.source || a.edge.target === b.edge.target;
+      if (curvesCross(a.sample, b.sample, shareEndpoint)) {
+        const bothSolid = a.edge.stroke !== 'dotted' && b.edge.stroke !== 'dotted';
+        crossingWeight += bothSolid ? 1.5 : 0.45;
+      }
+    }
+  }
+  const parents = new Map([...layout.graph.nodes, ...layout.graph.groups].map(entity => [entity.id, entity.parent]));
+  const inside = (id: string, groupId: string): boolean => {
+    let current: string | undefined = id;
+    while (current) { if (current === groupId) return true; current = parents.get(current); }
+    return false;
+  };
+  let intrusions = 0;
+  for (const item of samples) {
+    for (const group of layout.groups) {
+      if (inside(item.edge.source, group.group.id) || inside(item.edge.target, group.group.id)) continue;
+      const box = { x: group.x + 2, y: group.y + 2, width: Math.max(0, group.width - 4), height: Math.max(0, group.height - 4) };
+      if (sampleIntersectsBox(item.sample, box)) intrusions++;
+    }
+  }
   return Math.max(layout.width / aspectRatio, layout.height) + Math.sqrt(layout.width * layout.height) * 0.06
     + (length * 0.1 + detour * 0.18 + backJump * 0.35 + bends * 8) / count
-    + crossCount * 4;
+    + crossCount * 4 + (crossingWeight / count) * 420 + intrusions * 140;
 }
 
 async function layoutSections(
@@ -341,6 +394,7 @@ async function layoutSections(
       'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
       'elk.layered.considerModelOrder.crossingCounterNodeInfluence': '0.02',
       'elk.layered.crossingMinimization.forceNodeModelOrder': 'false',
+      'elk.layered.thoroughness': '30',
       'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
       'elk.layered.nodePlacement.favorStraightEdges': 'false',
       'elk.layered.mergeEdges': 'false',
@@ -419,7 +473,11 @@ async function layoutSections(
     const containers = new Set([root, ...elkEntities.values()]);
     let scaffold = 0;
     for (const container of containers) {
-      const actual = [...container.edges ?? []].filter(edge => edges.get(edge.id)!.stroke !== 'invisible');
+      const allActual = [...container.edges ?? []].filter(edge => edges.get(edge.id)!.stroke !== 'invisible');
+      const hasSolid = allActual.some(edge => edges.get(edge.id)!.stroke !== 'dotted');
+      // Do not insert rank-expanding dummy spacers on dotted secondary links when solid
+      // primary edges exist; otherwise side-channel sinks get pushed two ranks downstream.
+      const actual = hasSolid ? allActual.filter(edge => edges.get(edge.id)!.stroke !== 'dotted') : allActual;
       if (!container.children || !actual.length) continue;
       const annotation = (id: string) => {
         const edge = edges.get(id)!;
@@ -475,12 +533,12 @@ async function layoutSections(
           const needed = extent - freeBorderGap;
           if (needed > baseLayerGap + 4) {
             reserve(members.flatMap(edge => edge.sources), members.flatMap(edge => edge.targets), needed);
-          } else if (leafFan || sourceLeafFan) {
-            container.layoutOptions = { ...container.layoutOptions, 'elk.layered.crossingMinimization.forceNodeModelOrder': 'true' };
           }
-          if ((leafFan || sourceLeafFan) && needed > baseLayerGap + 4) {
-            const replaced = new Set(members.map(edge => edge.id));
-            container.edges = container.edges!.filter(edge => !replaced.has(edge.id));
+          if (leafFan || sourceLeafFan) {
+            if (needed > baseLayerGap + 4) {
+              const replaced = new Set(members.map(edge => edge.id));
+              container.edges = container.edges!.filter(edge => !replaced.has(edge.id));
+            }
             container.layoutOptions = { ...container.layoutOptions, 'elk.layered.crossingMinimization.forceNodeModelOrder': 'true' };
           }
         }

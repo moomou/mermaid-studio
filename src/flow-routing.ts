@@ -1,8 +1,8 @@
 import type { Box, CurvePath, DiagramEdge, DiagramLayout, Direction, FlowGraph, Point, PositionedEdge, PositionedNode } from './model.ts';
 import type { MeasureText } from './text.ts';
 import { EDGE_FONT_SIZE, EDGE_LINE_HEIGHT, wrapText } from './text.ts';
-import { advance, curveBounds, curveCost, curveIntersectsBox, curveIntersectsNode, directCurve, distance, flattenCurve, lineSegment, mix, shapePort, smoothGuide, viaCurve } from './curves.ts';
-import type { Port, Side } from './curves.ts';
+import { advance, channelCurve, curveBounds, curveCost, curveIntersectsBox, curveIntersectsNode, curvesCross, directCurve, distance, flattenCurve, lineSegment, mix, sampleCurve, sampleIntersectsBox, shapePort, smoothGuide, viaCurve } from './curves.ts';
+import type { CurveSample, Port, Side } from './curves.ts';
 import { GuideRouter } from './routing.ts';
 
 export function forwardEdges(graph: FlowGraph): Set<string> {
@@ -256,14 +256,17 @@ export function positionGroupCaptions(layout: DiagramLayout, measure: MeasureTex
     ...layout.groups.map(group => [group.group.id, { box: group, sectionId: group.sectionId }] as const),
   ]);
   const parents = new Map([...layout.graph.nodes, ...layout.graph.groups].map(entity => [entity.id, entity.parent]));
-  for (const group of layout.groups.filter(group => group.depth >= 0)) {
+  const sectionById = new Map(layout.sections.map(section => [section.section.id, section]));
+  for (const group of layout.groups) {
+    const lines = group.depth === -1 ? (sectionById.get(group.sectionId)?.lines ?? []) : group.lines;
+    if (!lines.length) continue;
     const members = layout.nodes.filter(node => {
       let parent = parents.get(node.node.id);
       while (parent) { if (parent === group.group.id) return true; parent = parents.get(parent); }
       return false;
     });
-    const width = Math.max(0, ...group.lines.map(line => measure(line, 16))) + 4;
-    const height = group.lines.length * 19 + 3;
+    const width = Math.max(0, ...lines.map(line => measure(line, 16))) + 4;
+    const height = lines.length * 19 + 3;
     const direction = frameDirection(layout, group.sectionId);
     const memberIds = new Set(members.map(node => node.node.id));
     const crossings = layout.graph.edges.filter(edge => forward.has(edge.id)
@@ -279,10 +282,10 @@ export function positionGroupCaptions(layout: DiagramLayout, measure: MeasureTex
     const hitsCrossing = (x: number): boolean => crossings.some(axis => axis >= x - 12 && axis <= x + width + 12);
     const hitsNode = (x: number): boolean => layout.nodes.some(node => overlaps({ x, y: group.y + 7, width, height }, expanded(node, 3)));
     let x = leftIn;
-    if ((direction === 'TB' || direction === 'BT') && crossings.length) {
+    if (crossings.length) {
       const axis = Math.min(...crossings);
       // Prefer positions strictly inside the subgraph boundary; only shift outside for a
-      // narrow single-entry container (which encloseLocalConnections can widen cleanly).
+      // narrow single-entry vertical container (which encloseLocalConnections can widen cleanly).
       const insideCandidates = [
         leftIn,
         rightIn,
@@ -292,7 +295,7 @@ export function positionGroupCaptions(layout: DiagramLayout, measure: MeasureTex
       const clearInside = insideCandidates.find(candidate => !hitsCrossing(candidate) && !hitsNode(candidate));
       if (clearInside !== undefined) {
         x = clearInside;
-      } else if (crossings.length === 1) {
+      } else if (group.depth >= 0 && crossings.length === 1 && (direction === 'TB' || direction === 'BT')) {
         const outsideCandidates = [axis - width - 16, axis + 16];
         x = outsideCandidates.find(candidate => !hitsNode(candidate)) ?? leftIn;
       } else {
@@ -329,7 +332,7 @@ export function routeFlowConnections(
       && insideGroup(edge.source) !== insideGroup(edge.target)
       && center(entities.get(insideGroup(edge.source) ? edge.target : edge.source)!.box).y < groupBox.y).length;
   };
-  const allGroupCaptions: Box[] = layout.groups.flatMap(group => group.caption ? [group.caption] : []);
+  const allGroupCaptions: Box[] = layout.groups.flatMap(group => group.caption ? [expanded(group.caption, 5)] : []);
   const sectionCaptions: Box[] = layout.sections
     .filter(section => section.headerHeight > 0 && section.lines.length > 0)
     .map(section => ({
@@ -352,6 +355,7 @@ export function routeFlowConnections(
   const outgoingFamilies = families(primary, 'source');
   const incomingFamilies = families(visible, 'target');
   const placed: PositionedEdge[] = [];
+  const placedSamples: { edge: DiagramEdge; sample: CurveSample }[] = [];
   const labelPaths = new Map<string, CurvePath>();
   type Endpoint = 'source' | 'target';
   const docks: { edge: DiagramEdge; endpoint: Endpoint; point: Point }[] = [];
@@ -365,12 +369,20 @@ export function routeFlowConnections(
     if (!last || !route.curves?.length) return;
     docks.push({ edge: route.edge, endpoint: 'source', point: route.curves[0].start },
       { edge: route.edge, endpoint: 'target', point: last });
+    for (const curve of route.curves) placedSamples.push({ edge: route.edge, sample: sampleCurve(curve, 3) });
   };
   for (const route of original.values()) if (options.preserve?.has(route.edge.id)) remember(route);
+  const insideEntity = (id: string, groupId: string): boolean => {
+    let current: string | undefined = id;
+    while (current) { if (current === groupId) return true; current = parentsForCaptions.get(current); }
+    return false;
+  };
+  const preservedLabels: Box[] = [...original.values()]
+    .flatMap(other => options.preserve?.has(other.edge.id) && other.label ? [expanded(other.label, 2)] : []);
   let guideRouter: GuideRouter | undefined;
   const getGuideRouter = (): GuideRouter => {
     if (guideRouter) return guideRouter;
-    const allBoxes: Box[] = [...layout.nodes, ...layout.groups, ...layout.sections, ...captions];
+    const allBoxes: Box[] = [...layout.nodes, ...layout.groups, ...layout.sections, ...captions, ...preservedLabels];
     const minX = allBoxes.length ? Math.min(...allBoxes.map(b => b.x)) : 0;
     const minY = allBoxes.length ? Math.min(...allBoxes.map(b => b.y)) : 0;
     const maxX = allBoxes.length ? Math.max(...allBoxes.map(b => b.x + b.width)) : layout.width;
@@ -378,12 +390,34 @@ export function routeFlowConnections(
     const routerObstacles = [
       ...layout.nodes.map(node => ({ x: node.x, y: node.y, width: node.width, height: node.height, owner: node.node.id })),
       ...captions.map(box => ({ x: box.x, y: box.y, width: box.width, height: box.height })),
+      ...preservedLabels.map(box => ({ x: box.x, y: box.y, width: box.width, height: box.height })),
     ];
     guideRouter = new GuideRouter(routerObstacles, { x: minX, y: minY, width: maxX - minX, height: maxY - minY });
     return guideRouter;
   };
   const allSides: Side[] = ['top', 'right', 'bottom', 'left'];
-  for (const edge of visible) {
+  // Route short primary spines before longer cross-group, dotted, and feedback links so
+  // secondary connections can cleanly avoid crossing established main paths.
+  const routePriority = (edge: DiagramEdge): number => {
+    if (options.preserve?.has(edge.id)) return 0;
+    const src = entities.get(edge.source)!;
+    const dst = entities.get(edge.target)!;
+    const isForward = forward.has(edge.id);
+    if (!isForward) return 5;
+    if (edge.stroke === 'dotted') return 4;
+    if (src.sectionId !== dst.sectionId) return 3;
+    if (parentsForCaptions.get(edge.source) === parentsForCaptions.get(edge.target)) return 1;
+    return 2;
+  };
+  const routingOrder = [...visible].sort((a, b) => {
+    const pa = routePriority(a);
+    const pb = routePriority(b);
+    if (pa !== pb) return pa - pb;
+    const da = distance(center(entities.get(a.source)!.box), center(entities.get(a.target)!.box));
+    const db = distance(center(entities.get(b.source)!.box), center(entities.get(b.target)!.box));
+    return da - db;
+  });
+  for (const edge of routingOrder) {
     const retained = original.get(edge.id);
     if (options.preserve?.has(edge.id) && retained?.curves) { placed.push(retained); continue; }
     const source = entities.get(edge.source)!;
@@ -482,6 +516,9 @@ export function routeFlowConnections(
     const nodeObstacles = [...entities.entries()]
       .filter(([id, entity]) => entity.node && id !== edge.source && id !== edge.target)
       .map(([, entity]) => expanded(entity.box, padding));
+    const unrelatedGroups: Box[] = layout.groups
+      .filter(group => !insideEntity(edge.source, group.group.id) && !insideEntity(edge.target, group.group.id))
+      .map(group => ({ x: group.x + 2, y: group.y + 2, width: Math.max(0, group.width - 4), height: Math.max(0, group.height - 4) }));
     const softObstacles = [
       ...captions.filter(box => !overlaps(box, source.box) && !overlaps(box, target.box)),
       ...[...original.values()].flatMap(other => options.preserve?.has(other.edge.id) && other.label ? [expanded(other.label, 2)] : []),
@@ -494,9 +531,39 @@ export function routeFlowConnections(
       && !softObstacles.some(box => curveIntersectsBox(path, box))
       && available(edge, 'source', path.start)
       && available(edge, 'target', path.segments.at(-1)?.end ?? path.start);
-    const bypassCurves = (a: Port, b: Port): CurvePath[] => {
+    const evaluateRoute = (path: CurvePath, sidePenalty = 0): { score: number; crosses: number; solidCrosses: number; intrusions: number } => {
+      const sample = sampleCurve(path, 3);
+      let arcLen = 0;
+      for (let i = 1; i < sample.points.length; i++) arcLen += distance(sample.points[i - 1], sample.points[i]);
+      let crosses = 0;
+      let solidCrosses = 0;
+      let crossPenalty = 0;
+      const isSolid = edge.stroke !== 'dotted';
+      for (const other of placedSamples) {
+        const shareEndpoint = edge.source === other.edge.source || edge.source === other.edge.target
+          || edge.target === other.edge.source || edge.target === other.edge.target;
+        if (curvesCross(sample, other.sample, shareEndpoint)) {
+          crosses++;
+          const otherSolid = other.edge.stroke !== 'dotted';
+          if (isSolid && otherSolid) { solidCrosses++; crossPenalty += 620; }
+          else if (!isSolid && otherSolid) crossPenalty += 320;
+          else if (isSolid && !otherSolid) crossPenalty += 160;
+          else crossPenalty += 140;
+        }
+      }
+      let intrusions = 0;
+      for (const groupBox of unrelatedGroups) {
+        if (sampleIntersectsBox(sample, groupBox)) intrusions++;
+      }
+      // Keep curve smoothness influential while preventing rounded corners on multi-segment
+      // obstacle guides from overriding crossing, intrusion, and backward-exit avoidance.
+      const geomCost = Math.min(arcLen * 2.2 + 320, curveCost(path));
+      return { score: geomCost + crossPenalty + intrusions * 950 + sidePenalty, crosses, solidCrosses, intrusions };
+    };
+    const bypassCurves = (a: Port, b: Port, includeGroups = true): CurvePath[] => {
       const probe = directCurve(a, b, Math.max(20, Math.min(120, distance(a.point, b.point) * 0.35)));
-      const hits = nodeObstacles.filter(box => curveIntersectsBox(probe, box));
+      const pool = includeGroups ? [...nodeObstacles, ...unrelatedGroups] : nodeObstacles;
+      const hits = pool.filter(box => curveIntersectsBox(probe, box));
       if (!hits.length) return [];
       const minX = Math.min(...hits.map(box => box.x));
       const maxX = Math.max(...hits.map(box => box.x + box.width));
@@ -511,8 +578,18 @@ export function routeFlowConnections(
       const ty = chordDy / chordLen;
       const out: CurvePath[] = [];
       for (const gap of [22, 44, 72]) {
-        const yTangent = { x: 0, y: Math.sign(chordDy) || 1 };
-        const xTangent = { x: Math.sign(chordDx) || 1, y: 0 };
+        const dySign = Math.sign(chordDy) || 1;
+        const dxSign = Math.sign(chordDx) || 1;
+        const yTangent = { x: 0, y: dySign };
+        const xTangent = { x: dxSign, y: 0 };
+        const topY = minY - 12;
+        const botY = maxY + 12;
+        const leftX = minX - 12;
+        const rightX = maxX + 12;
+        const vStartY = dySign > 0 ? topY : botY;
+        const vEndY = dySign > 0 ? botY : topY;
+        const hStartX = dxSign > 0 ? leftX : rightX;
+        const hEndX = dxSign > 0 ? rightX : leftX;
         out.push(
           viaCurve(a, { x: minX - gap, y: midY }, yTangent, b),
           viaCurve(a, { x: maxX + gap, y: midY }, yTangent, b),
@@ -520,17 +597,30 @@ export function routeFlowConnections(
           viaCurve(a, { x: midX, y: maxY + gap }, xTangent, b),
           viaCurve(a, { x: minX - gap, y: midY }, { x: tx, y: ty }, b),
           viaCurve(a, { x: maxX + gap, y: midY }, { x: tx, y: ty }, b),
+          // 2-waypoint channels clear tall or wide rectangular subgraphs without clipping their corners.
+          channelCurve(a, { x: minX - gap, y: vStartY }, { x: minX - gap, y: vEndY }, yTangent, b),
+          channelCurve(a, { x: maxX + gap, y: vStartY }, { x: maxX + gap, y: vEndY }, yTangent, b),
+          channelCurve(a, { x: hStartX, y: minY - gap }, { x: hEndX, y: minY - gap }, xTangent, b),
+          channelCurve(a, { x: hStartX, y: maxY + gap }, { x: hEndX, y: maxY + gap }, xTangent, b),
         );
       }
       return out;
     };
     let curve: CurvePath | undefined;
     let labelPath: CurvePath | undefined;
+    let bestRouteScore = Infinity;
+    let bestRouteCrosses = 0;
+    let bestRouteIntrusions = 0;
+    let bestRouteBack = false;
     if (crossSection && !feedback) {
       const sourceFrame = layout.sections.find(section => section.section.id === source.sectionId)!;
       const targetFrame = layout.sections.find(section => section.section.id === target.sectionId)!;
       const bridge = regionBridge(start, end, sourceFrame, targetFrame);
-      if (bridge && clear(bridge.path)) { curve = bridge.path; labelPath = bridge.label; }
+      if (bridge && clear(bridge.path)) {
+        const q = evaluateRoute(bridge.path, 0);
+        curve = bridge.path; labelPath = bridge.label;
+        bestRouteScore = q.score; bestRouteCrosses = q.solidCrosses; bestRouteIntrusions = q.intrusions;
+      }
     }
     if (crossSection && feedback && incoming.length > 1) {
       const sourceFrame = layout.sections.find(section => section.section.id === source.sectionId)!;
@@ -660,38 +750,56 @@ export function routeFlowConnections(
           candidates.push({ path: withStems(bypass, start, end), label: bypass });
         }
       }
-      const selected = candidates.filter(candidate => clear(candidate.path))
-        .map(candidate => ({ ...candidate, cost: curveCost(candidate.path) })).sort((a, b) => a.cost - b.cost)[0];
-      if (selected) {
-        curve = selected.path;
-        labelPath = sourceLabel ? { start: start.point, segments: [lineSegment(start.point, startJunction.point)] }
-          : targetLabel ? { start: endJunction.point, segments: [lineSegment(endJunction.point, end.point)] } : selected.label;
+      let bestPrimary: { path: CurvePath; label: CurvePath; score: number; crosses: number; solidCrosses: number; intrusions: number } | undefined;
+      for (const candidate of candidates) {
+        if (!clear(candidate.path)) continue;
+        const quality = evaluateRoute(candidate.path, 0);
+        if (!bestPrimary || quality.score < bestPrimary.score) bestPrimary = { ...candidate, ...quality };
       }
-    }
-    if (!curve && edge.source !== edge.target) {
-      let best = Infinity;
-      const sourceSides: Side[] = source.node?.node.shape === 'diamond' && fork
-        ? [startSide] : [startSide, ...allSides.filter(side => side !== startSide)];
-      const targetSides: Side[] = [endSide, ...allSides.filter(side => side !== endSide)];
-      const backwardStart = opposite[exits[direction]];
-      const targetDir = frameDirection(layout, target.sectionId);
-      const backwardEnd = exits[targetDir];
-      for (const a of sourceSides) for (const b of targetSides) {
-        const alternativeStart = port('source', a);
-        const alternativeEnd = port('target', b);
-        const reversePenalty = !feedback
-          ? (a === backwardStart && a !== startSide ? 420 : 0) + (b === backwardEnd && b !== endSide ? 320 : 0)
-          : 0;
-        const sidePenalty = (a === startSide ? 0 : 120) + (b === endSide ? 0 : 80) + reversePenalty;
-        const tries: CurvePath[] = [];
-        for (const factor of [0.35, 0.65]) {
-          tries.push(directCurve(alternativeStart, alternativeEnd, Math.max(20, Math.min(180, distance(alternativeStart.point, alternativeEnd.point) * factor))));
-        }
-        tries.push(...bypassCurves(alternativeStart, alternativeEnd));
-        for (const candidate of tries) {
-          if (!clear(candidate)) continue;
-          const cost = curveCost(candidate) + sidePenalty;
-          if (cost < best) { best = cost; curve = candidate; labelPath = candidate; }
+      if (bestPrimary) {
+        curve = bestPrimary.path;
+        bestRouteScore = bestPrimary.score;
+        bestRouteCrosses = bestPrimary.solidCrosses;
+        bestRouteIntrusions = bestPrimary.intrusions;
+        labelPath = sourceLabel ? { start: start.point, segments: [lineSegment(start.point, startJunction.point)] }
+          : targetLabel ? { start: endJunction.point, segments: [lineSegment(endJunction.point, end.point)] } : bestPrimary.label;
+      }
+      // If the primary-side curve crosses established lines or pierces an unrelated subgraph,
+      // also search alternate port sides and bypass arcs (preserving shared arrival stems on local fans).
+      const lockArrivalPort = !crossSection && !feedback && incoming.length > 2 && parallel.length === 1;
+      const lockDeparturePort = !crossSection && !feedback && outgoing.length > 2 && parallel.length === 1 && incoming.length <= 2;
+      if (edge.source !== edge.target && (!bestPrimary || bestPrimary.intrusions > 0 || bestPrimary.crosses > 0)) {
+        let best = bestPrimary ? bestPrimary.score : Infinity;
+        const sourceSides: Side[] = (source.node?.node.shape === 'diamond' && fork) || (lockDeparturePort && (!bestPrimary || bestPrimary.intrusions === 0))
+          ? [startSide] : [startSide, ...allSides.filter(side => side !== startSide)];
+        const targetSides: Side[] = lockArrivalPort && (!bestPrimary || bestPrimary.intrusions === 0)
+          ? [endSide] : [endSide, ...allSides.filter(side => side !== endSide)];
+        const backwardStart = opposite[exits[direction]];
+        const backwardEnd = opposite[endSide];
+        const isSolid = edge.stroke !== 'dotted';
+        for (const a of sourceSides) for (const b of targetSides) {
+          const alternativeStart = port('source', a);
+          const alternativeEnd = port('target', b);
+          const isBackStart = a === backwardStart || (crossSection && a === opposite[startSide]);
+          const reversePenalty = !feedback
+            ? (isBackStart && a !== startSide ? (isSolid ? 4000 : 480) : 0)
+              + (b === backwardEnd && b !== endSide ? (isSolid ? 640 : 320) : 0)
+            : 0;
+          const sidePenalty = (a === startSide ? 0 : 100) + (b === endSide ? 0 : 80) + reversePenalty;
+          const tries: CurvePath[] = [];
+          for (const factor of [0.35, 0.65]) {
+            tries.push(directCurve(alternativeStart, alternativeEnd, Math.max(20, Math.min(180, distance(alternativeStart.point, alternativeEnd.point) * factor))));
+          }
+          tries.push(...bypassCurves(alternativeStart, alternativeEnd));
+          for (const candidate of tries) {
+            if (!clear(candidate)) continue;
+            const q = evaluateRoute(candidate, sidePenalty);
+            if (q.score < best) {
+              best = q.score; curve = candidate; labelPath = candidate;
+              bestRouteScore = q.score; bestRouteCrosses = q.solidCrosses;
+              bestRouteIntrusions = q.intrusions; bestRouteBack = !feedback && isBackStart && a !== startSide;
+            }
+          }
         }
       }
     }
@@ -706,23 +814,40 @@ export function routeFlowConnections(
         if (clear(guided)) curve = guided;
       }
     }
-    if (!curve && edge.source !== edge.target) {
+    // Invoke the visibility guide router both when no simple curve cleared obstacles AND
+    // when the best simple curve had to exit backwards or pierce an unrelated subgraph.
+    const needsGuideUpgrade = Boolean(curve && !feedback && edge.stroke !== 'dotted'
+      && (bestRouteBack || bestRouteIntrusions > 0 || bestRouteCrosses >= 2));
+    if ((!curve || needsGuideUpgrade) && edge.source !== edge.target) {
       const router = getGuideRouter();
-      const sourceSides: Side[] = [startSide, ...allSides.filter(side => side !== startSide)];
-      const targetSides: Side[] = [endSide, ...allSides.filter(side => side !== endSide)];
-      for (const [strictCheck, pad] of [[true, 3], [true, 1], [false, 1]] as const) {
-        let best = Infinity;
+      const backwardStart = opposite[exits[direction]];
+      const backwardEnd = opposite[endSide];
+      const lockArrivalPort = !crossSection && !feedback && incoming.length > 2 && parallel.length === 1;
+      const lockDeparturePort = !crossSection && !feedback && outgoing.length > 2 && parallel.length === 1 && incoming.length <= 2;
+      const sourceSides: Side[] = lockDeparturePort && curve ? [startSide] : [startSide, ...allSides.filter(side => side !== startSide)];
+      const targetSides: Side[] = lockArrivalPort && curve ? [endSide] : [endSide, ...allSides.filter(side => side !== endSide)];
+      const passes: readonly (readonly [boolean, number])[] = curve
+        ? [[true, 3]]
+        : [[true, 3], [true, 1], [false, 1]];
+      for (const [strictCheck, pad] of passes) {
+        let best = curve ? bestRouteScore : Infinity;
         for (const a of sourceSides) for (const b of targetSides) {
+          const isBackStart = a === backwardStart || (crossSection && a === opposite[startSide]);
+          if (curve && !feedback && isBackStart && a !== startSide) continue;
           const sPort = port('source', a, 0, strictCheck);
           const ePort = port('target', b, 0, strictCheck);
           const raw = router.route(sPort.point, sPort.normal, ePort.point, ePort.normal, edge.source, edge.target, pad);
           if (!raw || raw.length < 2) continue;
           const candidate = smoothGuide(raw, strictCheck ? obstacles : nodeObstacles);
           if (!(strictCheck ? clear(candidate) : clearNodesOnly(candidate))) continue;
-          const cost = curveCost(candidate) + (a === startSide ? 0 : 80) + (b === endSide ? 0 : 60);
-          if (cost < best) { best = cost; curve = candidate; labelPath = candidate; }
+          const reversePenalty = !feedback
+            ? (isBackStart && a !== startSide ? 4000 : 0) + (b === backwardEnd && b !== endSide ? 640 : 0)
+            : 0;
+          const sidePenalty = (a === startSide ? 0 : 100) + (b === endSide ? 0 : 80) + reversePenalty;
+          const q = evaluateRoute(candidate, sidePenalty);
+          if (q.score < best) { best = q.score; curve = candidate; labelPath = candidate; }
         }
-        if (curve) break;
+        if (curve && !needsGuideUpgrade) break;
       }
     }
     if (!curve) throw new Error(`No smooth, clear connection could be drawn from "${edge.source}" to "${edge.target}".`);

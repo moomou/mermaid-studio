@@ -73,8 +73,10 @@ try {
       nativeFont: result.native.fittedFont,
       studioFont: result.studio.fittedFont,
       sharpJoins: result.studio.routing?.sharpJoins ?? 0,
+      crossings: result.studio.routing?.crossings ?? 0,
+      intrusions: result.studio.routing?.groupIntrusions ?? 0,
     });
-    console.log(`${item.id.padEnd(32)} native=${result.native.fittedFont}px  studio=${result.studio.fittedFont}px  sharpJoins=${result.studio.routing?.sharpJoins ?? 0}`);
+    console.log(`${item.id.padEnd(32)} native=${result.native.fittedFont}px  studio=${result.studio.fittedFont}px  cross=${result.studio.routing?.crossings ?? 0}  intr=${result.studio.routing?.groupIntrusions ?? 0}  sharp=${result.studio.routing?.sharpJoins ?? 0}`);
   }
 
   const { errors } = await browser('errors');
@@ -97,9 +99,9 @@ Every image below renders **identical Mermaid source** in equal side-by-side pan
 npm run compare
 \`\`\`
 
-| Diagram | Standard Mermaid (fitted label) | Mermaid Studio (fitted label) | Sharp Joins |
-| --- | ---: | ---: | ---: |
-${rows.map(r => `| [${r.title}](#${r.id}) | ${r.nativeSize} (${r.nativeFont}px) | ${r.studioSize} (${r.studioFont}px) | ${r.sharpJoins} |`).join('\n')}
+| Diagram | Standard Mermaid (fitted label) | Mermaid Studio (fitted label) | Edge Crossings | Group Intrusions | Sharp Joins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+${rows.map(r => `| [${r.title}](#${r.id}) | ${r.nativeSize} (${r.nativeFont}px) | ${r.studioSize} (${r.studioFont}px) | ${r.crossings} | ${r.intrusions} | ${r.sharpJoins} |`).join('\n')}
 
 ${rows.map(r => `## ${r.title}\n<a id="${r.id}"></a>\n\n${r.summary}.\n\n![${r.title}: Standard Mermaid vs. Mermaid Studio](./${r.id}.png)\n`).join('\n')}`;
 

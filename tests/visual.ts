@@ -5,7 +5,7 @@ import { layoutGraph } from '../src/layout.ts';
 import { renderDiagram } from '../src/render.ts';
 import { browserMeasure } from '../src/text.ts';
 import { renderingCases } from './fixtures/rendering-cases.ts';
-import { curveMetrics } from './route-metrics.ts';
+import { layoutMetrics } from './route-metrics.ts';
 import type { RouteMetrics } from './route-metrics.ts';
 
 interface PanelMetrics {
@@ -98,7 +98,7 @@ window.renderComparisons = async ids => {
         const layout = await layoutGraph(graph, engine, {
           automatic: true, detail: true, measure, aspectRatio: (pair.clientWidth / 2 - 24) / 366,
         });
-        routing = curveMetrics(layout.edges.filter(edge => edge.edge.stroke !== 'invisible').flatMap(edge => edge.curves ?? []));
+        routing = layoutMetrics(layout);
         studio = renderDiagram(layout, () => {});
       } else {
         studio = native.cloneNode(true) as SVGSVGElement;
@@ -143,7 +143,7 @@ window.renderShowcase = async (id, title) => {
     const layout = await layoutGraph(graph, engine, {
       automatic: true, detail: true, measure, aspectRatio: (pair.clientWidth / 2 - 24) / 566,
     });
-    routing = curveMetrics(layout.edges.filter(edge => edge.edge.stroke !== 'invisible').flatMap(edge => edge.curves ?? []));
+    routing = layoutMetrics(layout);
     studio = renderDiagram(layout, () => {});
   } else {
     studio = native.cloneNode(true) as SVGSVGElement;

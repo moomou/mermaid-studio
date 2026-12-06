@@ -58,6 +58,23 @@ export function directCurve(start: Port, end: Port, handle?: number): CurvePath 
   };
 }
 
+export function channelCurve(start: Port, w1: Point, w2: Point, tangent: Point, end: Port, handleScale = 0.42): CurvePath {
+  const d1 = distance(start.point, w1);
+  const d2 = distance(w2, end.point);
+  const h1 = Math.max(14, Math.min(110, d1 * handleScale));
+  const h2 = Math.max(14, Math.min(110, d2 * handleScale));
+  const p1 = clone(w1);
+  const p2 = clone(w2);
+  return {
+    start: clone(start.point),
+    segments: [
+      { control1: advance(start.point, start.normal, h1), control2: advance(p1, tangent, -h1), end: p1 },
+      lineSegment(p1, p2),
+      { control1: advance(p2, tangent, h2), control2: advance(end.point, end.normal, h2), end: clone(end.point) },
+    ],
+  };
+}
+
 export function viaCurve(start: Port, waypoint: Point, tangent: Point, end: Port, handleScale = 0.42): CurvePath {
   const d1 = distance(start.point, waypoint);
   const d2 = distance(waypoint, end.point);
@@ -279,4 +296,55 @@ export function curveBounds(path: CurvePath): Box {
 export function curveData(path: CurvePath): string {
   return `M ${path.start.x} ${path.start.y}${path.segments.map(segment =>
     ` C ${segment.control1.x} ${segment.control1.y} ${segment.control2.x} ${segment.control2.y} ${segment.end.x} ${segment.end.y}`).join('')}`;
+}
+
+export interface CurveSample {
+  points: Point[];
+  bounds: Box;
+}
+
+export function sampleCurve(path: CurvePath, tolerance = 3): CurveSample {
+  const points = flattenCurve(path, tolerance);
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const point of points) {
+    if (point.x < minX) minX = point.x;
+    if (point.y < minY) minY = point.y;
+    if (point.x > maxX) maxX = point.x;
+    if (point.y > maxY) maxY = point.y;
+  }
+  return { points, bounds: { x: minX, y: minY, width: maxX - minX, height: maxY - minY } };
+}
+
+function segmentsCross(a: Point, b: Point, c: Point, d: Point): boolean {
+  const ccw = (p1: Point, p2: Point, p3: Point): number =>
+    (p3.y - p1.y) * (p2.x - p1.x) - (p2.y - p1.y) * (p3.x - p1.x);
+  const d1 = ccw(a, b, c);
+  const d2 = ccw(a, b, d);
+  const d3 = ccw(c, d, a);
+  const d4 = ccw(c, d, b);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+export function curvesCross(a: CurveSample, b: CurveSample, shareEndpoint: boolean): boolean {
+  if (a.bounds.x > b.bounds.x + b.bounds.width || b.bounds.x > a.bounds.x + a.bounds.width
+    || a.bounds.y > b.bounds.y + b.bounds.height || b.bounds.y > a.bounds.y + a.bounds.height) return false;
+  const ap = a.points;
+  const bp = b.points;
+  for (let i = 0; i + 1 < ap.length; i++) {
+    const aNearEnd = i < 2 || i + 2 >= ap.length;
+    for (let j = 0; j + 1 < bp.length; j++) {
+      if (shareEndpoint && aNearEnd && (j < 2 || j + 2 >= bp.length)) continue;
+      if (segmentsCross(ap[i], ap[i + 1], bp[j], bp[j + 1])) return true;
+    }
+  }
+  return false;
+}
+
+export function sampleIntersectsBox(sample: CurveSample, box: Box): boolean {
+  if (sample.bounds.x >= box.x + box.width || box.x >= sample.bounds.x + sample.bounds.width
+    || sample.bounds.y >= box.y + box.height || box.y >= sample.bounds.y + sample.bounds.height) return false;
+  for (let i = 0; i + 1 < sample.points.length; i++) {
+    if (segmentIntersectsBox(sample.points[i], sample.points[i + 1], box)) return true;
+  }
+  return false;
 }

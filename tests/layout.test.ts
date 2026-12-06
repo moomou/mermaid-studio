@@ -12,7 +12,7 @@ import { wrapText, approximateMeasure, NODE_FONT_SIZE } from '../src/text.ts';
 import type { Box, DiagramLayout, FlowGraph } from '../src/model.ts';
 import { renderingCases } from './fixtures/rendering-cases.ts';
 import { curveBounds, curveCost, curveIntersectsBox, flattenCurve, insideNode } from '../src/curves.ts';
-import { curveMetrics } from './route-metrics.ts';
+import { curveMetrics, layoutMetrics } from './route-metrics.ts';
 
 const engine = new ELK();
 
@@ -635,4 +635,20 @@ test('mixed explicit subgraph directions stay honored when laid out adaptively',
   const f = layout.nodes.find(node => node.node.id === 'f')!;
   assert.ok(a.x < c.x, 'LR subgraph retains left-to-right flow');
   assert.ok(d.x > f.x, 'RL subgraph retains right-to-left flow');
+});
+
+test('complex multi-subgraph architectures avoid unrelated subgraph intrusions and keep crossings low', async () => {
+  const oauth = renderingCases.find(item => item.id === 'oauth2-oidc-bff')!;
+  const oauthLayout = await layoutGraph(await graph(oauth.source), engine, { automatic: true, detail: true, aspectRatio: 1.5 });
+  assertLayout(oauthLayout);
+  const oauthMetrics = layoutMetrics(oauthLayout);
+  assert.equal(oauthMetrics.groupIntrusions, 0, 'OAuth2 edges must not pierce unrelated subgraphs');
+  assert.ok((oauthMetrics.crossings ?? 99) <= 6, `Expected low crossings on oauth2-oidc-bff, got ${oauthMetrics.crossings}`);
+
+  const k8s = renderingCases.find(item => item.id === 'k8s-request-lifecycle')!;
+  const k8sLayout = await layoutGraph(await graph(k8s.source), engine, { automatic: true, detail: true, aspectRatio: 1.5 });
+  assertLayout(k8sLayout);
+  const k8sMetrics = layoutMetrics(k8sLayout);
+  assert.equal(k8sMetrics.groupIntrusions, 0, 'Kubernetes edges must not pierce unrelated pod subgraphs');
+  assert.ok((k8sMetrics.crossings ?? 99) <= 10, `Expected <= 10 crossings on k8s-request-lifecycle, got ${k8sMetrics.crossings}`);
 });
