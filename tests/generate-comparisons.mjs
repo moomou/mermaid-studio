@@ -62,21 +62,15 @@ try {
 
   for (const item of featured) {
     const { result } = await browser('eval', `window.renderShowcase(${JSON.stringify(item.id)}, ${JSON.stringify(item.title)})`);
+    const { native, studio } = result;
+    if (!native.reading || !studio.reading || !studio.routing) throw new Error(`Missing flowchart metrics for ${item.id}`);
+    if (native.nodes !== studio.nodes || native.edges !== studio.edges || native.reading.labels !== studio.reading.labels) {
+      throw new Error(`Mismatched node, edge or label counts for ${item.id}`);
+    }
     const file = join(outDir, `${item.id}.png`);
     await browser('screenshot', '--full', file);
-    rows.push({
-      id: item.id,
-      title: item.title,
-      summary: item.summary,
-      nativeSize: `${result.native.width} x ${result.native.height}`,
-      studioSize: `${result.studio.width} x ${result.studio.height}`,
-      nativeFont: result.native.fittedFont,
-      studioFont: result.studio.fittedFont,
-      sharpJoins: result.studio.routing?.sharpJoins ?? 0,
-      crossings: result.studio.routing?.crossings ?? 0,
-      intrusions: result.studio.routing?.groupIntrusions ?? 0,
-    });
-    console.log(`${item.id.padEnd(32)} native=${result.native.fittedFont}px  studio=${result.studio.fittedFont}px  cross=${result.studio.routing?.crossings ?? 0}  intr=${result.studio.routing?.groupIntrusions ?? 0}  sharp=${result.studio.routing?.sharpJoins ?? 0}`);
+    rows.push({ ...item, native, studio });
+    console.log(`${item.id.padEnd(32)} fit=${native.fittedFont}/${studio.fittedFont}px  label risks=${native.reading.labelRisks}/${studio.reading.labelRisks}  Studio crossings=${studio.routing.crossings}  backtracks=${studio.routing.backtracks}`);
   }
 
   const { errors } = await browser('errors');
@@ -90,6 +84,10 @@ try {
   await server.close();
 }
 
+const link = row => `[${row.title}](#${row.id})`;
+const size = panel => `${panel.width} x ${panel.height} (${panel.fittedFont}px)`;
+const pair = (row, key) => `${row.native.reading[key]} / ${row.studio.reading[key]}`;
+const total = key => ['native', 'studio'].map(side => rows.reduce((sum, row) => sum + row[side].reading[key], 0)).join(' / ');
 const readme = `# Side-by-Side Comparisons: Standard Mermaid vs. Mermaid Studio
 
 Every image below renders **identical Mermaid source** in equal side-by-side panels
@@ -99,9 +97,40 @@ Every image below renders **identical Mermaid source** in equal side-by-side pan
 npm run compare
 \`\`\`
 
-| Diagram | Standard Mermaid (fitted label) | Mermaid Studio (fitted label) | Edge Crossings | Group Intrusions | Sharp Joins |
+## Reading the rendered SVGs
+
+Pairs are **Standard / Studio**. The panels have the same node, visible edge and
+edge-label counts. Fitted size is for node text; zoom may still be necessary.
+
+| Diagram | Standard (fitted text) | Studio (fitted text) | Label risks | Heading hits | Tight turns | Wire length |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+${rows.map(r => `| ${link(r)} | ${size(r.native)} | ${size(r.studio)} | ${pair(r, 'labelRisks')} | ${pair(r, 'headingHits')} | ${pair(r, 'tightTurns')} | ${pair(r, 'traceLength')} |`).join('\n')}
+| **Total** | | | **${total('labelRisks')}** | **${total('headingHits')}** | **${total('tightTurns')}** | **${total('traceLength')}** |
+
+Both sides use the same browser measurements before fitting. A **label risk** is an
+edge label with no matching path or another path within six units of its box
+(${rows.reduce((sum, r) => sum + r.studio.reading.labels, 0)} labels per side). **Heading hits** count heading boxes touched by a wire.
+**Tight turns** count paths turning at least 60 degrees across two adjacent spans
+of about eight units each, including bends inside a single curve. **Wire length**
+sums path lengths in SVG units, including each traversal of a shared stem.
+
+## Studio routing checks
+
+| Diagram | Crossing pairs | Backtracks | Opposing ports | Group intrusions | Sharp joins |
 | --- | ---: | ---: | ---: | ---: | ---: |
-${rows.map(r => `| [${r.title}](#${r.id}) | ${r.nativeSize} (${r.nativeFont}px) | ${r.studioSize} (${r.studioFont}px) | ${r.crossings} | ${r.intrusions} | ${r.sharpJoins} |`).join('\n')}
+${rows.map(r => {
+  const m = r.studio.routing;
+  return `| ${link(r)} | ${m.crossings} | ${m.backtracks} | ${m.opposingPorts} | ${m.groupIntrusions} | ${m.sharpJoins} |`;
+}).join('\n')}
+
+Crossings count pairs of sampled curves, not distinct intersection points.
+Backtracks count directed solid backbone edges returning to an earlier section
+or reversing by more than one node font size within a common flow direction. Feedback
+and row wraps into later sections are not reversals. Opposing ports count
+arrivals and departures less than ten units apart at the same entity.
+Intrusions count wires entering unrelated declared groups. Sharp joins measure
+tangent discontinuities, not curvature. These are diagnostics, not a combined
+score: trace the main path, check grouping and read each return label in context.
 
 ${rows.map(r => `## ${r.title}\n<a id="${r.id}"></a>\n\n${r.summary}.\n\n![${r.title}: Standard Mermaid vs. Mermaid Studio](./${r.id}.png)\n`).join('\n')}`;
 

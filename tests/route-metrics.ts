@@ -1,21 +1,97 @@
-import type { CurvePath, DiagramLayout, Point } from '../src/model.ts';
-import { curvesCross, sampleCurve, sampleIntersectsBox } from '../src/curves.ts';
+import type { Box, CurvePath, DiagramLayout, Point } from '../src/model.ts';
+import { curvesCross, distance, sampleCurve, sampleIntersectsBox, segmentIntersectsBox } from '../src/curves.ts';
+import { flowBacktracks } from '../src/flow-routing.ts';
 
-export interface RouteMetrics {
+export interface ReadingMetrics {
+  traceLength: number;
+  tightTurns: number;
+  labelRisks: number;
+  labels: number;
+  headingHits: number;
+}
+
+interface Trace {
+  id: string;
+  length: number;
+  points: Point[];
+}
+
+export function readingMetrics(traces: Trace[], labels: { id: string; box: Box }[], headings: Box[]): ReadingMetrics {
+  const touches = (trace: Trace, box: Box) =>
+    trace.points.some((point, i) => i > 0 && segmentIntersectsBox(trace.points[i - 1], point, box));
+  const labelRisks = labels.filter(({ id, box }) => {
+    const near = { x: box.x - 6, y: box.y - 6, width: box.width + 12, height: box.height + 12 };
+    const owners = new Set(traces.filter(trace => touches(trace, near)).map(trace => trace.id));
+    return owners.size !== 1 || !owners.has(id);
+  }).length;
+  const tightTurns = traces.filter(({ points }) => points.some((p, i) => {
+    const a = points[i - 2];
+    const b = points[i + 2];
+    if (!a || !b) return false;
+    // Two adjacent 8-unit spans can turn sharply even inside a single cubic.
+    const dot = (p.x - a.x) * (b.x - p.x) + (p.y - a.y) * (b.y - p.y);
+    const lengths = distance(a, p) * distance(p, b);
+    return lengths > 0 && dot <= 0.5 * lengths;
+  })).length;
+  return {
+    traceLength: Math.round(traces.reduce((total, trace) => total + trace.length, 0)),
+    tightTurns, labelRisks, labels: labels.length,
+    headingHits: headings.filter(box => traces.some(trace => touches(trace, box))).length,
+  };
+}
+
+export function svgReadingMetrics(svg: SVGSVGElement): ReadingMetrics {
+  // Compare both renderers in drawing units, independent of CSS fitting and nested translations.
+  const toDrawing = svg.getScreenCTM()!.inverse();
+  const bounds = (element: Element): Box => {
+    const rect = element.getBoundingClientRect();
+    const { x, y } = new DOMPoint(rect.left, rect.top).matrixTransform(toDrawing);
+    const end = new DOMPoint(rect.right, rect.bottom).matrixTransform(toDrawing);
+    return { x, y, width: end.x - x, height: end.y - y };
+  };
+  const traces = [...svg.querySelectorAll<SVGPathElement>('path.flowchart-link, path.edge-line')].map(path => {
+    const id = path.dataset.id ?? path.closest<SVGGElement>('g.edge')?.dataset.edge;
+    if (!id) throw new Error('Cannot identify a rendered flowchart path.');
+    const transform = toDrawing.multiply(path.getScreenCTM()!);
+    const length = path.getTotalLength();
+    const steps = Math.max(1, Math.ceil(length / 4));
+    const points = Array.from({ length: steps + 1 }, (_, i) =>
+      path.getPointAtLength(length * i / steps).matrixTransform(transform));
+    return { id, length, points };
+  });
+  const ids = new Set(traces.map(trace => trace.id));
+  const labels = [...svg.querySelectorAll<SVGGElement>('g.edgeLabel > g.label, g[data-label-for]')]
+    .filter(label => label.textContent?.trim())
+    .map(label => {
+      const id = label.dataset.id ?? label.dataset.labelFor;
+      if (!id || !ids.has(id)) throw new Error(`No path for edge label "${label.textContent}".`);
+      return { id, box: bounds(label) };
+    });
+  const headings = [...svg.querySelectorAll('.cluster-label, .group-label, .section-title')].map(bounds);
+  return readingMetrics(traces, labels, headings);
+}
+
+interface CurveMetrics {
   length: number;
   sharpJoins: number;
   segments: number;
   maxJoinAngle: number;
-  crossings?: number;
-  groupIntrusions?: number;
+}
+
+export interface RouteMetrics extends CurveMetrics {
+  crossings: number;
+  groupIntrusions: number;
+  opposingPorts: number;
+  backtracks: number;
 }
 
 export function layoutMetrics(layout: DiagramLayout): RouteMetrics {
   const visible = layout.edges.filter(edge => edge.edge.stroke !== 'invisible');
   const base = curveMetrics(visible.flatMap(edge => edge.curves ?? []));
-  const samples = visible
-    .filter(edge => edge.curves?.length)
-    .map(edge => ({ edge: edge.edge, sample: sampleCurve(edge.curves![0], 3) }));
+  const samples = visible.map(({ edge, curves }) => {
+    if (!curves?.length) throw new Error(`No geometry for visible edge "${edge.id}".`);
+    return { edge, paths: curves.map(curve => sampleCurve(curve)) };
+  });
   let crossings = 0;
   for (let i = 0; i < samples.length; i++) {
     for (let j = i + 1; j < samples.length; j++) {
@@ -23,7 +99,7 @@ export function layoutMetrics(layout: DiagramLayout): RouteMetrics {
       const b = samples[j];
       const shareEndpoint = a.edge.source === b.edge.source || a.edge.source === b.edge.target
         || a.edge.target === b.edge.source || a.edge.target === b.edge.target;
-      if (curvesCross(a.sample, b.sample, shareEndpoint)) crossings++;
+      if (a.paths.some(path => b.paths.some(other => curvesCross(path, other, shareEndpoint)))) crossings++;
     }
   }
   const parents = new Map([...layout.graph.nodes, ...layout.graph.groups].map(entity => [entity.id, entity.parent]));
@@ -37,13 +113,17 @@ export function layoutMetrics(layout: DiagramLayout): RouteMetrics {
     for (const group of layout.groups) {
       if (inside(item.edge.source, group.group.id) || inside(item.edge.target, group.group.id)) continue;
       const box = { x: group.x + 2, y: group.y + 2, width: Math.max(0, group.width - 4), height: Math.max(0, group.height - 4) };
-      if (sampleIntersectsBox(item.sample, box)) groupIntrusions++;
+      if (item.paths.some(path => sampleIntersectsBox(path, box))) groupIntrusions++;
     }
   }
-  return { ...base, crossings, groupIntrusions };
+  let opposingPorts = 0;
+  for (const a of samples) for (const b of samples) {
+    if (a !== b && a.edge.target === b.edge.source && distance(a.paths.at(-1)!.points.at(-1)!, b.paths[0].points[0]) < 10) opposingPorts++;
+  }
+  return { ...base, crossings, groupIntrusions, opposingPorts, backtracks: flowBacktracks(layout) };
 }
 
-export function curveMetrics(paths: CurvePath[]): RouteMetrics {
+export function curveMetrics(paths: CurvePath[]): CurveMetrics {
   const result = { length: 0, sharpJoins: 0, segments: 0, maxJoinAngle: 0 };
   const length = (point: Point) => Math.hypot(point.x, point.y);
   const vector = (a: Point, b: Point) => ({ x: b.x - a.x, y: b.y - a.y });

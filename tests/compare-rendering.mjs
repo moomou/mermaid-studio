@@ -35,6 +35,10 @@ try {
     case: item.id,
     native: item.native?.fittedFont,
     studio: item.studio?.fittedFont,
+    labelRisks: item.studio?.routing && `${item.native.reading.labelRisks}/${item.studio.reading.labelRisks}`,
+    headingHits: item.studio?.routing && `${item.native.reading.headingHits}/${item.studio.reading.headingHits}`,
+    tightTurns: item.studio?.routing && `${item.native.reading.tightTurns}/${item.studio.reading.tightTurns}`,
+    backtracks: item.studio?.routing?.backtracks,
     sharpJoins: item.studio?.routing?.sharpJoins,
     error: item.error ?? '',
   })));

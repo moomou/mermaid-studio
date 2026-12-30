@@ -83,9 +83,10 @@ The pinned, official Mermaid parser handles syntax and produces an owned graph
 snapshot. It is not a regex reimplementation of the grammar.
 
 1. A compact, connected layout is compared with a reading-region layout. Canvas
-   proportions, overall extent, wire length, and curvature guide the choice. Extra
-   regions must provide a substantial improvement, rather than splitting a
-   simple branch or hub merely to reach a region-count target.
+   proportions, overall extent, crossings, wire length, and curvature guide the
+   choice. If a vertical layout still has spare width, Studio can try stopping
+   the grouping process one merge earlier. Inferred regions should not introduce
+   backward steps just to reduce crossings. Explicit mixed directions take priority.
 2. Declared outer subgraphs become indivisible units during region inference.
    Their nested boundaries are retained.
 3. Weighted connectivity merges related units. Dotted edges have less influence
@@ -93,10 +94,10 @@ snapshot. It is not a regex reimplementation of the grammar.
    region-count target.
 4. An independently rooted subgraph stays separate when outside control links
    only join it downstream of its entry.
-5. Each region is completed before composition: its nodes, internal curves,
-   feedback lanes, captions, and labels all contribute to its bounds. Bridges
-   then connect the finished regions through their gutters. Every visible
-   source edge remains an individually drawn and traceable connection.
+5. Nodes, internal curves, feedback lanes, captions, and labels contribute to
+   region bounds. Bridges connect the regions through their gutters. Local dotted
+   links between groups can yield to the main flow, and a label crowded by a new
+   bridge can move along its own wire. Every visible source edge is still drawn.
 
 Simple charts have no invented headings, numbering, or placeholder diagram
 title. Nodes use the same 16-pixel text size as standard Mermaid, with smaller
@@ -110,10 +111,11 @@ traces. Routing penalizes integrated curvature, so a tiny hook costs more than a
 deliberate broad turn. Decisions depart toward their targets; headings move
 away from entry axes instead of making the spine detour around text.
 
-Compatible fans may share stems, while distinct relation styles and opposing
-returns retain separate ports. Layout-only spacers reserve real curve and label
-corridors without adding visible nodes. Labels are placed on their actual
-connections and avoid other wires, nodes, and unrelated boundaries.
+Compatible fans may share stems. Opposing returns use distinct ports and avoid
+retracing the middle of the outgoing arrow. Long returns can share an outside
+lane without crossing intermediate groups. Layout-only spacers reserve curve
+and label corridors without adding visible nodes. Labels favor positions where
+only their own connection is nearby.
 
 Region headings come from entry nodes/subgraphs. They are topology-based reading
 aids, **not generated architectural meaning or a claim of execution order**.
@@ -172,6 +174,14 @@ styles, six complex multi-subgraph system architectures, and nine native-renderi
 Studio rendering from identical source. The gallery deliberately uses equal
 panel sizes; fitted node-label size is supporting evidence, not an aesthetic
 score or a claim that every possible diagram is better.
+
+The [showcase](comparisons/README.md) measures both rendered SVGs for ambiguous
+edge labels, wires through headings, tight turns inside otherwise smooth curves,
+and total path length. Studio also checks direction changes, opposing ports,
+crossing pairs and unrelated-group intrusions against the parsed graph. Read
+these separately: a smaller drawing can hide a return under a forward arrow,
+and splitting a dense rank can trade crossings for backward jumps. Trace a
+primary path, a branch and a return in each panel before judging readability.
 
 With `agent-browser` installed, regenerate the committed side-by-side showcase in
 `comparisons/`, or capture the full 46-case gallery and check actual uploads,

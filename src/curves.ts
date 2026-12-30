@@ -59,10 +59,15 @@ export function directCurve(start: Port, end: Port, handle?: number): CurvePath 
 }
 
 export function channelCurve(start: Port, w1: Point, w2: Point, tangent: Point, end: Port, handleScale = 0.42): CurvePath {
-  const d1 = distance(start.point, w1);
-  const d2 = distance(w2, end.point);
-  const h1 = Math.max(14, Math.min(110, d1 * handleScale));
-  const h2 = Math.max(14, Math.min(110, d2 * handleScale));
+  // On a shallow approach a handle sized by the long lateral displacement
+  // can overshoot the waypoint and dip into the obstacle being bypassed.
+  const handle = (port: Port, point: Point, sign: number) => {
+    const aligned = (port.normal.x * tangent.x + port.normal.y * tangent.y) * sign > 0;
+    const progress = ((point.x - port.point.x) * tangent.x + (point.y - port.point.y) * tangent.y) * sign;
+    return Math.max(14, Math.min(110, distance(port.point, point) * handleScale, aligned ? progress : Infinity));
+  };
+  const h1 = handle(start, w1, 1);
+  const h2 = handle(end, w2, -1);
   const p1 = clone(w1);
   const p2 = clone(w2);
   return {
@@ -303,7 +308,7 @@ export interface CurveSample {
   bounds: Box;
 }
 
-export function sampleCurve(path: CurvePath, tolerance = 3): CurveSample {
+export function sampleCurve(path: CurvePath, tolerance = 0.5): CurveSample {
   const points = flattenCurve(path, tolerance);
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const point of points) {
@@ -315,14 +320,27 @@ export function sampleCurve(path: CurvePath, tolerance = 3): CurveSample {
   return { points, bounds: { x: minX, y: minY, width: maxX - minX, height: maxY - minY } };
 }
 
-function segmentsCross(a: Point, b: Point, c: Point, d: Point): boolean {
-  const ccw = (p1: Point, p2: Point, p3: Point): number =>
-    (p3.y - p1.y) * (p2.x - p1.x) - (p2.y - p1.y) * (p3.x - p1.x);
+function ccw(p1: Point, p2: Point, p3: Point): number {
+  const area = (p3.y - p1.y) * (p2.x - p1.x) - (p2.y - p1.y) * (p3.x - p1.x);
+  return Math.abs(area) < 1e-8 ? 0 : area;
+}
+
+function segmentsCross(ap: Point[], i: number, bp: Point[], j: number, split?: Point, join?: Point): boolean {
+  const a = ap[i], b = ap[i + 1], c = bp[j], d = bp[j + 1];
+  if (Math.max(a.x, b.x) < Math.min(c.x, d.x) || Math.min(a.x, b.x) > Math.max(c.x, d.x)
+    || Math.max(a.y, b.y) < Math.min(c.y, d.y) || Math.min(a.y, b.y) > Math.max(c.y, d.y)) return false;
   const d1 = ccw(a, b, c);
   const d2 = ccw(a, b, d);
   const d3 = ccw(c, d, a);
   const d4 = ccw(c, d, b);
-  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+  // At a subdivision vertex, count a through-crossing but not a tangent
+  // touch or a terminating port. The next segment owns its starting vertex.
+  const beforeC = d1 === 0 && j > 0 ? ccw(a, b, bp[j - 1]) : d1;
+  const beforeA = d3 === 0 && i > 0 ? ccw(c, d, ap[i - 1]) : d3;
+  if (beforeC * d2 >= 0 || beforeA * d4 >= 0) return false;
+  if (!split && !join) return true;
+  const hit = mix(a, b, d3 / (d3 - d4));
+  return !(split && distance(hit, split) < 8 || join && distance(hit, join) < 8);
 }
 
 export function curvesCross(a: CurveSample, b: CurveSample, shareEndpoint: boolean): boolean {
@@ -330,11 +348,18 @@ export function curvesCross(a: CurveSample, b: CurveSample, shareEndpoint: boole
     || a.bounds.y > b.bounds.y + b.bounds.height || b.bounds.y > a.bounds.y + a.bounds.height) return false;
   const ap = a.points;
   const bp = b.points;
+  // Adaptive subdivision can make tangent branches appear to cross just as they
+  // join. Ignore only the junction itself, not entire first/last segments.
+  let split: Point | undefined;
+  let join: Point | undefined;
+  if (shareEndpoint) {
+    const count = Math.min(ap.length, bp.length);
+    for (let i = 0; i < count && distance(ap[i], bp[i]) < 0.01; i++) split = ap[i];
+    for (let i = 1; i <= count && distance(ap.at(-i)!, bp.at(-i)!) < 0.01; i++) join = ap.at(-i);
+  }
   for (let i = 0; i + 1 < ap.length; i++) {
-    const aNearEnd = i < 2 || i + 2 >= ap.length;
     for (let j = 0; j + 1 < bp.length; j++) {
-      if (shareEndpoint && aNearEnd && (j < 2 || j + 2 >= bp.length)) continue;
-      if (segmentsCross(ap[i], ap[i + 1], bp[j], bp[j + 1])) return true;
+      if (segmentsCross(ap, i, bp, j, split, join)) return true;
     }
   }
   return false;

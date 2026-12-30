@@ -348,7 +348,7 @@ export function routeConnections(layout: DiagramLayout, measure: MeasureText): v
     if (!entities.has(link.edge.source) || !entities.has(link.edge.target)) throw new Error('A cross-section connection has no endpoint.');
     const sourceSection = layout.sections.find(section => section.section.id === link.sourceSection)!;
     const targetSection = layout.sections.find(section => section.section.id === link.targetSection)!;
-    const horizontal = sourceSection.x !== targetSection.x;
+    const horizontal = sourceSection.y === targetSection.y;
     const forward = horizontal ? targetSection.x > sourceSection.x : targetSection.y > sourceSection.y;
     const first = horizontal ? (forward ? 0 : 1) : (forward ? 2 : 3);
     const opposite = first ^ 1;

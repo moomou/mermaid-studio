@@ -7,16 +7,51 @@ Every image below renders **identical Mermaid source** in equal side-by-side pan
 npm run compare
 ```
 
-| Diagram | Standard Mermaid (fitted label) | Mermaid Studio (fitted label) | Edge Crossings | Group Intrusions | Sharp Joins |
+## Reading the rendered SVGs
+
+Pairs are **Standard / Studio**. The panels have the same node, visible edge and
+edge-label counts. Fitted size is for node text; zoom may still be necessary.
+
+| Diagram | Standard (fitted text) | Studio (fitted text) | Label risks | Heading hits | Tight turns | Wire length |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [KidsMealToys deployment](#deployment) | 1212 x 3442 (2.6px) | 2092 x 945 (6.6px) | 0 / 0 | 2 / 0 | 0 / 0 | 9860 / 6976 |
+| [Data platform](#data) | 644 x 1695 (5.3px) | 1172 x 587 (11.7px) | 0 / 0 | 2 / 0 | 0 / 0 | 2183 / 2277 |
+| [OAuth2 / OIDC with Backend-for-Frontend](#oauth2-oidc-bff) | 1997 x 1293 (6.9px) | 977 x 917 (9.9px) | 2 / 0 | 0 / 0 | 0 / 0 | 9557 / 4587 |
+| [Kubernetes Production Request Lifecycle](#k8s-request-lifecycle) | 2564 x 846 (5.4px) | 1217 x 837 (10.8px) | 0 / 0 | 2 / 0 | 0 / 0 | 4083 / 4245 |
+| [Optimizing Compiler & Diagnostics Pipeline](#compiler-pipeline-diagnostics) | 3672 x 480 (3.7px) | 1279 x 741 (10.8px) | 0 / 0 | 0 / 0 | 0 / 0 | 11501 / 4325 |
+| [Multi-Producer Multi-Consumer Event Broker](#event-broker-fanout-fanin) | 1411 x 895 (9.8px) | 934 x 806 (11.2px) | 0 / 0 | 2 / 0 | 0 / 0 | 5674 / 4619 |
+| [Raft Consensus & Log Replication](#raft-consensus) | 1658 x 1379 (6.6px) | 1349 x 850 (10.2px) | 4 / 0 | 1 / 0 | 0 / 0 | 6332 / 5449 |
+| [Mixed-Direction Manufacturing & QA Loop](#mixed-direction-subgraphs) | 1574 x 1259 (7.2px) | 741 x 945 (9.6px) | 0 / 0 | 1 / 0 | 0 / 0 | 4042 / 2375 |
+| **Total** | | | **6 / 0** | **10 / 0** | **0 / 0** | **53232 / 34853** |
+
+Both sides use the same browser measurements before fitting. A **label risk** is an
+edge label with no matching path or another path within six units of its box
+(76 labels per side). **Heading hits** count heading boxes touched by a wire.
+**Tight turns** count paths turning at least 60 degrees across two adjacent spans
+of about eight units each, including bends inside a single curve. **Wire length**
+sums path lengths in SVG units, including each traversal of a shared stem.
+
+## Studio routing checks
+
+| Diagram | Crossing pairs | Backtracks | Opposing ports | Group intrusions | Sharp joins |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [KidsMealToys deployment](#deployment) | 1212 x 3442 (2.6px) | 1510 x 1630 (5.6px) | 4 | 0 | 0 |
-| [Data platform](#data) | 644 x 1695 (5.3px) | 1172 x 587 (11.7px) | 1 | 0 | 0 |
-| [OAuth2 / OIDC with Backend-for-Frontend](#oauth2-oidc-bff) | 1997 x 1293 (6.9px) | 880 x 903 (10px) | 3 | 0 | 0 |
-| [Kubernetes Production Request Lifecycle](#k8s-request-lifecycle) | 2564 x 846 (5.4px) | 1217 x 873 (10.4px) | 9 | 0 | 0 |
-| [Optimizing Compiler & Diagnostics Pipeline](#compiler-pipeline-diagnostics) | 3672 x 480 (3.7px) | 1279 x 741 (10.8px) | 0 | 0 | 0 |
-| [Multi-Producer Multi-Consumer Event Broker](#event-broker-fanout-fanin) | 1411 x 895 (9.8px) | 955 x 806 (11.2px) | 1 | 0 | 0 |
-| [Raft Consensus & Log Replication](#raft-consensus) | 1658 x 1379 (6.6px) | 1365 x 850 (10.1px) | 8 | 0 | 0 |
-| [Mixed-Direction Manufacturing & QA Loop](#mixed-direction-subgraphs) | 1574 x 1259 (7.2px) | 741 x 981 (9.2px) | 0 | 0 | 0 |
+| [KidsMealToys deployment](#deployment) | 3 | 0 | 0 | 0 | 0 |
+| [Data platform](#data) | 1 | 0 | 0 | 0 | 0 |
+| [OAuth2 / OIDC with Backend-for-Frontend](#oauth2-oidc-bff) | 3 | 0 | 0 | 0 | 0 |
+| [Kubernetes Production Request Lifecycle](#k8s-request-lifecycle) | 7 | 0 | 0 | 0 | 0 |
+| [Optimizing Compiler & Diagnostics Pipeline](#compiler-pipeline-diagnostics) | 0 | 0 | 0 | 0 | 0 |
+| [Multi-Producer Multi-Consumer Event Broker](#event-broker-fanout-fanin) | 0 | 0 | 0 | 0 | 0 |
+| [Raft Consensus & Log Replication](#raft-consensus) | 7 | 0 | 0 | 0 | 0 |
+| [Mixed-Direction Manufacturing & QA Loop](#mixed-direction-subgraphs) | 0 | 0 | 0 | 0 | 0 |
+
+Crossings count pairs of sampled curves, not distinct intersection points.
+Backtracks count directed solid backbone edges returning to an earlier section
+or reversing by more than one node font size within a common flow direction. Feedback
+and row wraps into later sections are not reversals. Opposing ports count
+arrivals and departures less than ten units apart at the same entity.
+Intrusions count wires entering unrelated declared groups. Sharp joins measure
+tangent discontinuities, not curvature. These are diagnostics, not a combined
+score: trace the main path, check grouping and read each return label in context.
 
 ## KidsMealToys deployment
 <a id="deployment"></a>

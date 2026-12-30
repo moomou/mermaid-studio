@@ -11,8 +11,8 @@ import { renderDiagram } from '../src/render.ts';
 import { wrapText, approximateMeasure, NODE_FONT_SIZE } from '../src/text.ts';
 import type { Box, DiagramLayout, FlowGraph } from '../src/model.ts';
 import { renderingCases } from './fixtures/rendering-cases.ts';
-import { curveBounds, curveCost, curveIntersectsBox, flattenCurve, insideNode } from '../src/curves.ts';
-import { curveMetrics, layoutMetrics } from './route-metrics.ts';
+import { curveBounds, curveCost, curveIntersectsBox, curvesCross, flattenCurve, insideNode, lineSegment, sampleCurve } from '../src/curves.ts';
+import { curveMetrics, layoutMetrics, readingMetrics } from './route-metrics.ts';
 
 const engine = new ELK();
 
@@ -281,6 +281,15 @@ test('authored safe links remain SVG links rather than application panels', asyn
 test('the complete deployment diagram stays compact without collapsed steps or reference lookups', async () => {
   const input = await graph(examples[0].source);
   const layout = await layoutGraph(input, engine, { automatic: true, detail: true });
+  const original = await layoutGraph(input, engine, { automatic: true, detail: true, strategy: 'regions' });
+  const fitted = (drawing: DiagramLayout) => Math.min(1.6 / drawing.width, 1 / drawing.height);
+  assert.ok(fitted(layout) > fitted(original) * 1.1, 'A tall column should make use of spare canvas width');
+  const metrics = layoutMetrics(layout);
+  assert.equal(metrics.groupIntrusions, 0, 'Long returns go around the intervening groups');
+  assert.equal(metrics.backtracks, 0);
+  const returns = layout.edges.filter(edge => edge.crossSection && edge.edge.stroke === 'dotted');
+  const arrivals = returns.map(edge => edge.curves!.at(-1)!.segments.at(-1)!.end);
+  assert.equal(new Set(arrivals.map(point => `${point.x},${point.y}`)).size, 1);
   const referenceScale = Math.min(1968 / layout.width, 1330 / layout.height, 1);
   assert.ok(NODE_FONT_SIZE * referenceScale >= 11, 'Full labels remain readable at the supplied reference image size');
   assert.equal(layout.edges.length, 26);
@@ -385,8 +394,53 @@ test('fans use shared stems while preserving every individually traceable connec
       endpoints.set(edge.edge.target, arrivals);
     }
     for (const arrivals of endpoints.values()) assert.equal(arrivals.size, 1, 'Shared destinations have one deliberate arrival instead of a comb');
+    const metrics = layoutMetrics(layout);
+    assert.equal(metrics.backtracks, 0, `${id}: no forward edge should loop behind the source rank`);
+    // Only pairs with opposite endpoint order must cross: choose two inputs and two stages.
+    assert.equal(metrics.crossings, id === 'dense-layers' ? 6 * 6 : 0, id);
     assertLayout(layout);
   }
+});
+
+test('crossings at sample vertices count, but tangent touches and shared stems do not', () => {
+  const trace = (...coordinates: [number, number][]) => {
+    const points = coordinates.map(([x, y]) => ({ x, y }));
+    return sampleCurve({ start: points[0], segments: points.slice(1).map((end, i) => lineSegment(points[i], end)) });
+  };
+  const path = trace([0, 0], [50, 50], [100, 100]);
+  assert.ok(curvesCross(path, trace([0, 100], [50, 50], [100, 0]), false));
+  assert.ok(curvesCross(path, trace([0, 100], [100, 0]), true), 'A common node does not excuse a crossing far from its ports');
+  assert.equal(curvesCross(path, trace([0, 100], [50, 50], [50, 100]), false), false);
+  assert.equal(curvesCross(path, trace([0, 100], [50, 50], [100, 100]), true), false);
+});
+
+test('reading checks distinguish a nearby owner from a stray or shared wire and catch tight bends', () => {
+  const points = [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 8, y: 0 }, { x: 8, y: 4 }, { x: 8, y: 8 }];
+  const owner = { id: 'owner', length: 16, points };
+  const other = { id: 'other', length: 16, points: [{ x: 0, y: 30 }, { x: 16, y: 30 }] };
+  const box = { x: 2, y: -2, width: 8, height: 4 };
+  const metrics = readingMetrics([owner, other], [
+    { id: 'owner', box },
+    { id: 'other', box },
+    { id: 'owner', box: { ...box, y: 50 } },
+    { id: 'owner', box: { ...box, height: 30 } },
+  ], [box, { ...box, x: 40 }]);
+  assert.equal(metrics.labelRisks, 3);
+  assert.equal(metrics.headingHits, 1);
+  assert.equal(metrics.tightTurns, 1);
+});
+
+test('reading order tolerates feedback and wrapped rows but catches a reversal inside a forward curve', async () => {
+  const input = await graph('flowchart LR\nA --> B --> C\nC --> A');
+  const layout = await layoutGraph(input, engine, { automatic: true, detail: true });
+  assert.equal(layoutMetrics(layout).backtracks, 0);
+  const path = layout.edges.find(edge => edge.edge.source === 'A')!.curves![0];
+  path.segments[0].control1.x = path.start.x - 100;
+  assert.equal(layoutMetrics(layout).backtracks, 1);
+  const example = renderingCases.find(item => item.id === 'mixed-direction-subgraphs')!;
+  const mixed = await layoutGraph(await graph(example.source), engine, { automatic: true, detail: true });
+  assert.equal(layoutMetrics(mixed).backtracks, 0);
+  assert.equal(mixed.sections.find(section => section.section.nodeIds.length === 1)!.lines.length, 0);
 });
 
 test('curvature costs penalize abrupt changes rather than merely counting guide vertices', () => {
@@ -637,18 +691,26 @@ test('mixed explicit subgraph directions stay honored when laid out adaptively',
   assert.ok(d.x > f.x, 'RL subgraph retains right-to-left flow');
 });
 
-test('complex multi-subgraph architectures avoid unrelated subgraph intrusions and keep crossings low', async () => {
-  const oauth = renderingCases.find(item => item.id === 'oauth2-oidc-bff')!;
-  const oauthLayout = await layoutGraph(await graph(oauth.source), engine, { automatic: true, detail: true, aspectRatio: 1.5 });
-  assertLayout(oauthLayout);
-  const oauthMetrics = layoutMetrics(oauthLayout);
-  assert.equal(oauthMetrics.groupIntrusions, 0, 'OAuth2 edges must not pierce unrelated subgraphs');
-  assert.ok((oauthMetrics.crossings ?? 99) <= 6, `Expected low crossings on oauth2-oidc-bff, got ${oauthMetrics.crossings}`);
-
-  const k8s = renderingCases.find(item => item.id === 'k8s-request-lifecycle')!;
-  const k8sLayout = await layoutGraph(await graph(k8s.source), engine, { automatic: true, detail: true, aspectRatio: 1.5 });
-  assertLayout(k8sLayout);
-  const k8sMetrics = layoutMetrics(k8sLayout);
-  assert.equal(k8sMetrics.groupIntrusions, 0, 'Kubernetes edges must not pierce unrelated pod subgraphs');
-  assert.ok((k8sMetrics.crossings ?? 99) <= 10, `Expected <= 10 crossings on k8s-request-lifecycle, got ${k8sMetrics.crossings}`);
+test('complex flows keep opposing arrows distinct, labels unambiguous and headers clear', async () => {
+  for (const [id, limit] of [['oauth2-oidc-bff', 6], ['k8s-request-lifecycle', 10], ['event-broker-fanout-fanin', 0]] as const) {
+    const example = renderingCases.find(item => item.id === id)!;
+    const layout = await layoutGraph(await graph(example.source), engine, { automatic: true, detail: true, aspectRatio: 1.5 });
+    assertLayout(layout);
+    const metrics = layoutMetrics(layout);
+    assert.equal(metrics.groupIntrusions, 0, id);
+    assert.ok(metrics.crossings <= limit, `${id}: expected <= ${limit} crossing pairs, got ${metrics.crossings}`);
+    assert.equal(metrics.opposingPorts, 0, id);
+    assert.equal(metrics.backtracks, 0, id);
+    for (const route of layout.edges) {
+      for (const group of layout.groups) if (group.caption) {
+        assert.ok(!route.curves!.some(path => curveIntersectsBox(path, group.caption!)), `${id}: covered ${group.group.label}`);
+      }
+      if (!route.edge.label) continue;
+      assert.ok(route.label);
+      const { x, y, width, height } = route.label;
+      const near = { x: x - 6, y: y - 6, width: width + 12, height: height + 12 };
+      const owners = layout.edges.filter(other => other.curves?.some(path => curveIntersectsBox(path, near)));
+      assert.deepEqual(owners.map(other => other.edge.id), [route.edge.id], `${id}: ${route.edge.label}`);
+    }
+  }
 });

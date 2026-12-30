@@ -12,7 +12,7 @@ interface Community {
   volume: number;
 }
 
-export function buildStructure(graph: FlowGraph, automatic = true): Structure {
+export function buildStructure(graph: FlowGraph, automatic = true, minimumRegions = 1): Structure {
   const entities = [...graph.nodes, ...graph.groups];
   const parents = new Map(entities.map(entity => [entity.id, entity.parent]));
   const groupIds = new Set(graph.groups.map(group => group.id));
@@ -104,7 +104,7 @@ export function buildStructure(graph: FlowGraph, automatic = true): Structure {
     };
     const isSingleUngrouped = (community: Community): boolean =>
       community.atoms.length === 1 && community.atoms[0].mass === 1 && !groupIds.has(community.atoms[0].id);
-    while (communities.length > target && totalWeight > 0) {
+    while (communities.length > Math.max(target, minimumRegions) && totalWeight > 0) {
       let best: { a: number; b: number; score: number } | undefined;
       for (let a = 0; a < communities.length; a++) {
         for (let b = a + 1; b < communities.length; b++) {

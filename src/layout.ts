@@ -7,7 +7,7 @@ import { buildStructure } from './structure.ts';
 import { approximateMeasure, EDGE_FONT_SIZE, EDGE_LINE_HEIGHT, NODE_FONT_SIZE, NODE_LINE_HEIGHT, nodeLines, wrapText } from './text.ts';
 import type { MeasureText } from './text.ts';
 import { routeConnections } from './routing.ts';
-import { forwardEdges, positionGroupCaptions, routeFlowConnections } from './flow-routing.ts';
+import { flowBacktracks, forwardEdges, positionGroupCaptions, routeFlowConnections } from './flow-routing.ts';
 import { curveBounds, curveCost, curveIntersectsBox, curvesCross, flattenCurve, sampleCurve, sampleIntersectsBox } from './curves.ts';
 
 export interface LayoutSettings {
@@ -211,7 +211,8 @@ export async function layoutGraph(
 ): Promise<DiagramLayout> {
   const structure = buildStructure(graph, settings.automatic);
   if (!structure.sections.length) throw new Error('Add at least one node to this flowchart.');
-  if (settings.strategy === 'regions') return layoutSections(graph, engine, settings, structure);
+  const forward = forwardEdges(graph);
+  if (settings.strategy === 'regions') return layoutSections(graph, engine, settings, structure, forward);
   const aspectRatio = Math.max(0.25, Math.min(4, settings.aspectRatio ?? 1.6));
   const section: Section = {
     id: 'section-0', index: 0, label: '', inferred: false,
@@ -224,26 +225,38 @@ export async function layoutGraph(
   let connected: DiagramLayout | undefined;
   let failure: unknown;
   try {
-    connected = await layoutSections(graph, engine, settings, compact);
+    connected = await layoutSections(graph, engine, settings, compact, forward);
   } catch (error) {
     failure = error;
   }
   if (structure.sections.length > 1) {
+    const hasMixedDirections = graph.groups.some(group => group.direction && group.direction !== graph.direction);
+    // Splitting a dense rank can reduce pairwise crossings by sending primary
+    // links back to earlier sections. Do not buy that reduction with lost order.
+    const maxBacktracks = connected && !hasMixedDirections ? flowBacktracks(connected, forward) : Infinity;
     const hasHorizontalFlow = graph.direction === 'LR' || graph.direction === 'RL'
       || graph.groups.some(group => group.direction === 'LR' || group.direction === 'RL');
-    const orientations: (boolean | undefined)[] = hasHorizontalFlow ? [true, false] : [undefined];
     let bestRegions: DiagramLayout | undefined;
     let bestRegionCost = Infinity;
-    for (const arrangeHorizontal of orientations) {
+    const consider = async (grouping: Structure, arrangeHorizontal: boolean) => {
       try {
-        const candidate = await layoutSections(graph, engine, settings, structure, arrangeHorizontal);
+        const candidate = await layoutSections(graph, engine, settings, grouping, forward, arrangeHorizontal);
+        if (flowBacktracks(candidate, forward) > maxBacktracks) return;
         const cost = layoutCost(candidate, aspectRatio);
         if (cost < bestRegionCost) { bestRegions = candidate; bestRegionCost = cost; }
       } catch (error) {
         if (!failure) failure = error;
       }
+    };
+    await consider(structure, true);
+    if (hasHorizontalFlow) {
+      await consider(structure, false);
+    } else if (settings.automatic && bestRegions && bestRegions.height * aspectRatio > bestRegions.width * 1.4) {
+      // Try stopping community merging one step earlier if the canvas has room
+      // for another column. Do not break a declared group to balance heights.
+      const finer = buildStructure(graph, true, structure.sections.length + 1);
+      if (finer.sections.length > structure.sections.length) await consider(finer, true);
     }
-    const hasMixedDirections = graph.groups.some(group => group.direction && group.direction !== graph.direction);
     // Extra reading regions must earn their added headings and cross-region wires,
     // unless declared subgraphs have explicit mixed directions or regions substantially
     // reduce solid edge crossings without worsening overall layout cost.
@@ -261,7 +274,7 @@ export async function layoutGraph(
 function solidCrossings(layout: DiagramLayout): number {
   const samples = layout.edges
     .filter(edge => edge.edge.stroke !== 'invisible' && edge.edge.stroke !== 'dotted' && edge.curves?.length)
-    .map(edge => ({ edge: edge.edge, sample: sampleCurve(edge.curves![0], 3) }));
+    .map(edge => ({ edge: edge.edge, sample: sampleCurve(edge.curves![0]) }));
   let count = 0;
   for (let i = 0; i < samples.length; i++) {
     for (let j = i + 1; j < samples.length; j++) {
@@ -314,7 +327,7 @@ function layoutCost(layout: DiagramLayout, aspectRatio: number): number {
   const count = Math.max(1, visible.length);
   const samples = visible
     .filter(edge => edge.curves?.length)
-    .map(edge => ({ edge: edge.edge, sample: sampleCurve(edge.curves![0], 3) }));
+    .map(edge => ({ edge: edge.edge, sample: sampleCurve(edge.curves![0]) }));
   let crossingWeight = 0;
   for (let i = 0; i < samples.length; i++) {
     for (let j = i + 1; j < samples.length; j++) {
@@ -352,6 +365,7 @@ async function layoutSections(
   engine: Pick<ELK, 'layout'>,
   settings: LayoutSettings,
   structure: Structure,
+  backbone: Set<string>,
   forceHorizontal?: boolean,
 ): Promise<DiagramLayout> {
   const measure = settings.measure ?? approximateMeasure;
@@ -365,7 +379,6 @@ async function layoutSections(
   const edges = new Map(graph.edges.map(edge => [edge.id, edge]));
   const parents = new Map([...graph.nodes, ...graph.groups].map(entity => [entity.id, entity.parent]));
   const sizes = new Map<string, NodeSize>();
-  const backbone = forwardEdges(graph);
   const groupLines = new Map<string, string[]>();
   const edgeLines = new Map<string, string[]>();
   for (const node of graph.nodes) sizes.set(node.id, measureNode(node, settings.detail, measure));
@@ -486,6 +499,11 @@ async function layoutSections(
           : Math.max(...lines.map(line => measure(line, EDGE_FONT_SIZE))) + 10;
       };
       const baseLayerGap = vertical ? 34 : 46;
+      // Nested ELK containers otherwise default to a 20px gap, smaller than a
+      // single-line label. Keep room for annotations even without a spacer rank.
+      if (container !== root && allActual.some(edge => edges.get(edge.id)!.label)) {
+        container.layoutOptions = { ...container.layoutOptions, 'elk.layered.spacing.nodeNodeBetweenLayers': String(baseLayerGap) };
+      }
       const reserve = (sources: string[], targets: string[], extent: number) => {
         // Layout-only spacers reserve a curve corridor without stretching unrelated ranks.
         const id = `space:${section.id}:${scaffold++}`;
@@ -525,8 +543,10 @@ async function layoutSections(
           // Skip redundant spacers when the natural layer gap plus boundary padding already fits cleanly.
           if (!vertical && label <= baseLayerGap && (members.length === 2 || (members.length <= 3 && label === 0 && crossesGroup))) continue;
           members.forEach(edge => fanned.add(edge.id));
+          // Horizontal fans need a full text-width run before the curves converge.
+          const leafExtent = vertical ? Math.min(100, Math.max(64, label + 26)) : label ? label + 96 : 88;
           const extent = leafFan || sourceLeafFan
-            ? Math.min(vertical ? 100 : 118, Math.max(vertical ? 64 : 88, label + (vertical ? 26 : 24)))
+            ? leafExtent
             : members.length > 2
               ? Math.min(vertical ? 100 : 120, Math.max(vertical ? 66 : 90, label + (vertical ? 24 : 22) + (members.length - 2) * 3))
               : Math.min(vertical ? 96 : 112, Math.max(vertical ? 64 : 88, label + 20));
@@ -593,12 +613,12 @@ async function layoutSections(
   result.titleLines = titled ? wrapText(graph.title, diagramWidth - 32, 20, measure) : [];
   let titleHeight = result.titleLines.length ? 16 + result.titleLines.length * 24 : 0;
   let cursor = outerPadding + (horizontal ? 0 : titleHeight);
+  const numbered = structure.sections.filter(section => section.inferred && !section.groupIds.length && section.nodeIds.length > 1);
   const sectionTitles = localLayouts.map(({ section, lifted }, index) => {
     if (lifted) return wrapText(groups.get(lifted)!.label, widths[index] - 24, 16, measure);
     if (!guided) return [];
-    // When declared subgraphs already frame and title this region, avoid slapping
-    // a redundant or mismatched inferred heading above them.
-    if (section.groupIds.length > 0) return [];
+    // A lone numbered heading or a frame repeating its only node adds no reading order.
+    if (section.groupIds.length || (section.inferred && (numbered.length < 2 || section.nodeIds.length === 1))) return [];
     return wrapText(section.label, widths[index] - 54, 13, measure);
   });
   const sectionHeaderHeights = localLayouts.map(({ lifted }, index) => {
@@ -765,7 +785,11 @@ async function layoutSections(
   result.width = finalWidth;
   result.height = horizontal ? Math.max(...result.sections.map(card => card.y + card.height)) + outerPadding
     : cursor - gaps.at(-1)! + outerPadding;
-  const localEdges = new Set(result.edges.filter(edge => edge.curves).map(edge => edge.edge.id));
+  // Local dotted bridges establish the region bounds, but should yield to the
+  // solid backbone once the neighboring regions and their ports are known.
+  const localEdges = new Set(result.edges.filter(({ edge, curves }) => curves
+    && !(guided && edge.stroke === 'dotted' && backbone.has(edge.id) && parents.get(edge.source) !== parents.get(edge.target)))
+    .map(edge => edge.edge.id));
   try {
     routeConnections(result, measure);
   } catch {

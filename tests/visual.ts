@@ -5,8 +5,8 @@ import { layoutGraph } from '../src/layout.ts';
 import { renderDiagram } from '../src/render.ts';
 import { browserMeasure } from '../src/text.ts';
 import { renderingCases } from './fixtures/rendering-cases.ts';
-import { layoutMetrics } from './route-metrics.ts';
-import type { RouteMetrics } from './route-metrics.ts';
+import { layoutMetrics, svgReadingMetrics } from './route-metrics.ts';
+import type { ReadingMetrics, RouteMetrics } from './route-metrics.ts';
 
 interface PanelMetrics {
   width: number;
@@ -16,6 +16,7 @@ interface PanelMetrics {
   edges: number;
   layout?: string;
   routing?: RouteMetrics;
+  reading?: ReadingMetrics;
 }
 
 interface Comparison {
@@ -56,13 +57,14 @@ function panel(parent: HTMLElement, name: string, svg: SVGSVGElement): PanelMetr
   svg.style.top = `${(drawing.clientHeight - height * scale) / 2}px`;
   svg.style.transform = `scale(${scale})`;
   svg.style.backgroundColor ||= '#fff';
-  const label = svg.querySelector('.node-label, .nodeLabel, .messageText') ?? svg.querySelector('text');
+  const label = svg.querySelector('.node .node-label, .node .nodeLabel, .messageText') ?? svg.querySelector('text');
   const font = label ? Number.parseFloat(getComputedStyle(label).fontSize) : 16;
   const metrics = {
     width: Math.round(width), height: Math.round(height), fittedFont: Math.round(font * scale * 10) / 10,
     nodes: svg.querySelectorAll('.node').length,
     edges: svg.querySelectorAll('.edge, .flowchart-link').length,
     layout: svg.dataset.layout,
+    reading: svg.querySelector('.flowchart-link, .edge-line') ? svgReadingMetrics(svg) : undefined,
   };
   caption.textContent = `${name} | ${metrics.width} x ${metrics.height} | fitted label ${metrics.fittedFont}px`;
   svg.dataset.originalViewBox = `${x} ${y} ${width} ${height}`;
