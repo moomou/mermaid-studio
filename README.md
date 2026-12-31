@@ -98,6 +98,11 @@ snapshot. It is not a regex reimplementation of the grammar.
    region bounds. Bridges connect the regions through their gutters. Local dotted
    links between groups can yield to the main flow, and a label crowded by a new
    bridge can move along its own wire. Every visible source edge is still drawn.
+6. For two-way traffic between flat subgraphs, Studio also tries placing nodes on
+   the sides facing their peers. The alternative must fit at least as well, keep
+   labels and group headings clear, and not increase solid crossings, backward
+   steps or the longest detour. Explicit subgraph directions, nested boundaries
+   and invisible constraints keep their original layout strategy.
 
 Simple charts have no invented headings, numbering, or placeholder diagram
 title. Nodes use the same 16-pixel text size as standard Mermaid, with smaller
@@ -114,8 +119,9 @@ away from entry axes instead of making the spine detour around text.
 Compatible fans may share stems. Opposing returns use distinct ports and avoid
 retracing the middle of the outgoing arrow. Long returns can share an outside
 lane without crossing intermediate groups. Layout-only spacers reserve curve
-and label corridors without adding visible nodes. Labels favor positions where
-only their own connection is nearby.
+and label corridors without adding visible nodes. Labels use the available gap
+between nodes and leave space for arrowheads. The router checks for wires
+obstructed by group boundaries that grew around local loops and labels.
 
 Region headings come from entry nodes/subgraphs. They are topology-based reading
 aids, **not generated architectural meaning or a claim of execution order**.
@@ -175,13 +181,18 @@ Studio rendering from identical source. The gallery deliberately uses equal
 panel sizes; fitted node-label size is supporting evidence, not an aesthetic
 score or a claim that every possible diagram is better.
 
-The [showcase](comparisons/README.md) measures both rendered SVGs for ambiguous
-edge labels, wires through headings, tight turns inside otherwise smooth curves,
-and total path length. Studio also checks direction changes, opposing ports,
-crossing pairs and unrelated-group intrusions against the parsed graph. Read
-these separately: a smaller drawing can hide a return under a forward arrow,
-and splitting a dense rank can trade crossings for backward jumps. Trace a
-primary path, a branch and a return in each panel before judging readability.
+`npm run compare` evaluates **the entire corpus** at three usable canvas sizes:
+860 x 566, 764 x 366 and 366 x 566. It regenerates the eight featured PNGs, the
+[summary](comparisons/README.md) and [per-case measurements](comparisons/corpus.csv).
+Compare the same case and canvas across revisions; the three sizes are repeated
+views, not three independent diagrams. Expected native fallbacks are checked
+separately. Unexpected fallback or missing nodes, visible edges or labels fail
+the run.
+
+Read the measures separately. A shorter drawing can still have long detours.
+A label can sit on the correct wire but cover its arrowhead. Splitting a dense
+rank can trade crossings for backward jumps. Trace a primary path, a branch
+and a return in each panel before judging readability.
 
 With `agent-browser` installed, regenerate the committed side-by-side showcase in
 `comparisons/`, or capture the full 46-case gallery and check actual uploads,
@@ -249,6 +260,7 @@ labelled **Development build**, rather than displaying a deployment date.
 | `src/import.ts` | Markdown fence extraction without rendering document HTML |
 | `src/structure.ts` | Deterministic topology-based regions, preservation of declared boundaries |
 | `src/layout.ts` / `src/geometry.ts` | Local layout, natural sizing, shape intersections |
+| `src/interface-layout.ts` | Alternative placement for two-way traffic between groups |
 | `src/curves.ts` | Cubic geometry, curvature cost, curve bounds, and collision checks |
 | `src/flow-routing.ts` | Semantic ports, curve and label placement, shared stems, return lanes |
 | `src/routing.ts` | Bounded optional orthogonal obstacle guides |

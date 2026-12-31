@@ -11,7 +11,7 @@ import { renderDiagram } from '../src/render.ts';
 import { wrapText, approximateMeasure, NODE_FONT_SIZE } from '../src/text.ts';
 import type { Box, DiagramLayout, FlowGraph } from '../src/model.ts';
 import { renderingCases } from './fixtures/rendering-cases.ts';
-import { curveBounds, curveCost, curveIntersectsBox, curvesCross, flattenCurve, insideNode, lineSegment, sampleCurve } from '../src/curves.ts';
+import { curveBounds, curveCost, curveIntersectsBox, curvesCross, flattenCurve, insideNode, lineSegment, pathExcess, sampleCurve, viaCurve } from '../src/curves.ts';
 import { curveMetrics, layoutMetrics, readingMetrics } from './route-metrics.ts';
 
 const engine = new ELK();
@@ -313,6 +313,7 @@ test('compatible feedback connections share one arrival stem without losing indi
 test('adaptive layouts preserve readable geometry across the comparison corpus in both grouping modes', async () => {
   for (const example of renderingCases) {
     const input = await parseSource(example.source);
+    assert.equal(input.kind, example.native ? 'native' : 'flowchart', example.id);
     if (input.kind !== 'flowchart') continue;
     for (const automatic of [true, false]) {
       const layout = await layoutGraph(input, engine, { automatic, detail: true });
@@ -396,6 +397,7 @@ test('fans use shared stems while preserving every individually traceable connec
     for (const arrivals of endpoints.values()) assert.equal(arrivals.size, 1, 'Shared destinations have one deliberate arrival instead of a comb');
     const metrics = layoutMetrics(layout);
     assert.equal(metrics.backtracks, 0, `${id}: no forward edge should loop behind the source rank`);
+    assert.equal(metrics.obscuredMarkers, 0, `${id}: fan labels must leave the arrowheads visible`);
     // Only pairs with opposite endpoint order must cross: choose two inputs and two stages.
     assert.equal(metrics.crossings, id === 'dense-layers' ? 6 * 6 : 0, id);
     assertLayout(layout);
@@ -428,6 +430,30 @@ test('reading checks distinguish a nearby owner from a stray or shared wire and 
   assert.equal(metrics.labelRisks, 3);
   assert.equal(metrics.headingHits, 1);
   assert.equal(metrics.tightTurns, 1);
+  assert.equal(metrics.excessLength, 5, 'A bent path has excess length but a straight path does not');
+  assert.equal(metrics.longestDetour, 5);
+});
+
+test('a sideways bypass between facing ports does not backtrack into the previous rank', () => {
+  const path = viaCurve(
+    { point: { x: 0, y: 0 }, normal: { x: 0, y: 1 } },
+    { x: 180, y: 24 }, { x: 1, y: 0 },
+    { point: { x: 360, y: 48 }, normal: { x: 0, y: -1 } },
+  );
+  const points = flattenCurve(path);
+  assert.ok(points.every((p, i) => i === 0 || p.y >= points[i - 1].y));
+});
+
+test('wrapped decision labels fit the gap without masking their markers', async () => {
+  const input = await graph(renderingCases.find(item => item.id === 'long-labels')!.source);
+  const layout = await layoutGraph(input, engine, {
+    automatic: true, detail: true, measure: (text, size) => approximateMeasure(text, size) * 0.9,
+  });
+  for (const { edge, label } of layout.edges.filter(route => route.edge.label)) {
+    assert.ok(label && label.lines.length <= 2, edge.label);
+    assert.equal(label.lines.join(' '), edge.label);
+  }
+  assert.equal(layoutMetrics(layout).obscuredMarkers, 0);
 });
 
 test('reading order tolerates feedback and wrapped rows but catches a reversal inside a forward curve', async () => {
@@ -441,6 +467,18 @@ test('reading order tolerates feedback and wrapped rows but catches a reversal i
   const mixed = await layoutGraph(await graph(example.source), engine, { automatic: true, detail: true });
   assert.equal(layoutMetrics(mixed).backtracks, 0);
   assert.equal(mixed.sections.find(section => section.section.nodeIds.length === 1)!.lines.length, 0);
+});
+
+test('portrait routing clears nested boundaries enlarged by feedback without obscuring local labels', async () => {
+  const input = await graph(renderingCases.find(item => item.id === 'data')!.source);
+  const layout = await layoutGraph(input, engine, {
+    automatic: true, detail: true, aspectRatio: 366 / 566, measure: (text, size) => approximateMeasure(text, size) * 0.9,
+  });
+  assert.equal(layout.sections.length, 1);
+  assert.equal(layoutMetrics(layout).groupIntrusions, 0);
+  for (const route of layout.edges.filter(edge => edge.label)) {
+    assert.ok(!layout.edges.some(other => other !== route && other.curves?.some(path => curveIntersectsBox(path, route.label!))));
+  }
 });
 
 test('curvature costs penalize abrupt changes rather than merely counting guide vertices', () => {
@@ -691,8 +729,36 @@ test('mixed explicit subgraph directions stay honored when laid out adaptively',
   assert.ok(d.x > f.x, 'RL subgraph retains right-to-left flow');
 });
 
+test('two-way group exchanges keep the reading direction and do not detour behind a group', async () => {
+  for (const direction of ['TB', 'BT', 'LR', 'RL']) {
+    const input = await graph(`flowchart ${direction}
+      subgraph req[Requester]
+        send[Send] --> wait[Await confirmation]
+      end
+      subgraph ship[Warehouse]
+        move[Pick] --> sort[Pack] --> send2[Ship]
+      end
+      send -->|Select| move
+      sort -->|Cost| wait
+      wait -->|Accept| sort
+      send2 -->|Tracking code| wait`);
+    const layout = await layoutGraph(input, engine, { automatic: true, detail: true, aspectRatio: 1.5 });
+    assertLayout(layout);
+    const [a, b] = ['req', 'ship'].map(id => layout.groups.find(g => g.group.id === id)!);
+    assert.ok(direction === 'TB' ? a.y < b.y : direction === 'BT' ? a.y > b.y : direction === 'LR' ? a.x < b.x : a.x > b.x);
+    const metrics = layoutMetrics(layout);
+    assert.equal(metrics.crossings, 0);
+    assert.equal(metrics.opposingPorts, 0);
+    assert.equal(metrics.backtracks, 0);
+    for (const route of layout.edges) {
+      assert.ok(pathExcess(flattenCurve(route.curves![0])) < 120, `${direction}: ${route.edge.label}`);
+    }
+    if (direction === 'TB') assert.ok(metrics.length < 950, 'Pack and its requester can exchange messages directly');
+  }
+});
+
 test('complex flows keep opposing arrows distinct, labels unambiguous and headers clear', async () => {
-  for (const [id, limit] of [['oauth2-oidc-bff', 6], ['k8s-request-lifecycle', 10], ['event-broker-fanout-fanin', 0]] as const) {
+  for (const [id, limit] of [['oauth2-oidc-bff', 1], ['k8s-request-lifecycle', 10], ['event-broker-fanout-fanin', 0]] as const) {
     const example = renderingCases.find(item => item.id === id)!;
     const layout = await layoutGraph(await graph(example.source), engine, { automatic: true, detail: true, aspectRatio: 1.5 });
     assertLayout(layout);
@@ -700,6 +766,7 @@ test('complex flows keep opposing arrows distinct, labels unambiguous and header
     assert.equal(metrics.groupIntrusions, 0, id);
     assert.ok(metrics.crossings <= limit, `${id}: expected <= ${limit} crossing pairs, got ${metrics.crossings}`);
     assert.equal(metrics.opposingPorts, 0, id);
+    assert.equal(metrics.obscuredMarkers, 0, id);
     assert.equal(metrics.backtracks, 0, id);
     for (const route of layout.edges) {
       for (const group of layout.groups) if (group.caption) {

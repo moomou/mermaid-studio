@@ -1,5 +1,6 @@
 import type { Box, CurvePath, DiagramEdge, DiagramLayout, Direction, FlowGraph, Point, PositionedEdge, PositionedNode } from './model.ts';
 import type { MeasureText } from './text.ts';
+import { markerDepth } from './geometry.ts';
 import { EDGE_FONT_SIZE, EDGE_LINE_HEIGHT, NODE_FONT_SIZE, wrapText } from './text.ts';
 import { advance, channelCurve, curveBounds, curveCost, curveIntersectsBox, curveIntersectsNode, curvesCross, directCurve, distance, flattenCurve, lineSegment, mix, sampleCurve, sampleIntersectsBox, shapePort, smoothGuide, viaCurve } from './curves.ts';
 import type { CurveSample, Port, Side } from './curves.ts';
@@ -364,7 +365,7 @@ export function positionGroupCaptions(layout: DiagramLayout, measure: MeasureTex
 export function routeFlowConnections(
   layout: DiagramLayout,
   measure: MeasureText,
-  options: { forward?: Set<string>; fit?: boolean; preserve?: Set<string> } = {},
+  options: { forward?: Set<string>; fit?: boolean; preserve?: Set<string>; interfaces?: boolean; bounds?: Box } = {},
 ): void {
   const forward = options.forward ?? forwardEdges(layout.graph);
   const entities = new Map<string, Entity>([
@@ -486,11 +487,12 @@ export function routeFlowConnections(
         const candidate = shapePort(entity.box, side, entity.node, offset + delta);
         const occupied = strict && conflict(edge, endpoint, candidate.point);
         if (!occupied) return candidate;
-        if (!step && !crossSection && !reverse.length && endpoint === occupied.endpoint) {
+        if (!step && !crossSection && !reverse.length && (endpoint === occupied.endpoint || options.interfaces)) {
           // Order neighboring ports by their far ends so the wires needn't swap sides.
           const peer = endpoint === 'source' ? 'target' : 'source';
           const axis = side === 'top' || side === 'bottom' ? 'x' : 'y';
-          if (center(entities.get(edge[peer])!.box)[axis] < center(entities.get(occupied.edge[peer])!.box)[axis]) pitch = -12;
+          const reference = endpoint === occupied.endpoint ? entities.get(occupied.edge[peer])! : entity;
+          if (center(entities.get(edge[peer])!.box)[axis] < center(reference.box)[axis]) pitch = -12;
         }
       }
       return shapePort(entity.box, side, entity.node, offset);
@@ -509,6 +511,10 @@ export function routeFlowConnections(
     let endSide = opposite[startSide];
     const forwardProjection = (targetCenter.x - sourceCenter.x) * (startSide === 'right' ? 1 : startSide === 'left' ? -1 : 0)
       + (targetCenter.y - sourceCenter.y) * (startSide === 'bottom' ? 1 : startSide === 'top' ? -1 : 0);
+    const sameGroup = parents.get(edge.source) === parents.get(edge.target);
+    const lateral = vertical ? targetCenter.x - sourceCenter.x : targetCenter.y - sourceCenter.y;
+    const returnAcross = options.interfaces && !sameGroup && forwardProjection < 0;
+    const towardPeer: Side = vertical ? lateral < 0 ? 'left' : 'right' : lateral < 0 ? 'top' : 'bottom';
     if (crossSection) {
       const sourceFrame = layout.sections.find(section => section.section.id === source.sectionId)!;
       const targetFrame = layout.sections.find(section => section.section.id === target.sectionId)!;
@@ -523,6 +529,19 @@ export function routeFlowConnections(
         && exits[direction] === opposite[exits[targetDirection]]) {
         startSide = exits[direction];
         endSide = opposite[exits[targetDirection]];
+      }
+    } else if (options.interfaces) {
+      // Peers on one rank face each other. Other wires use the facing group
+      // boundaries unless a wide fan can leave directly toward its destination.
+      if (sameGroup && Math.abs(forwardProjection) < 1) {
+        startSide = towardPeer;
+        endSide = opposite[startSide];
+      } else if (returnAcross) {
+        startSide = opposite[exits[direction]];
+        endSide = exits[direction];
+      } else if (sameGroup ? incoming.length > 2 && Math.abs(lateral) > 1.5 * Math.abs(forwardProjection)
+        : outgoing.length > 1 && Math.abs(lateral) > forwardProjection && !incomingFamilies.has(edge.source)) {
+        startSide = towardPeer;
       }
     } else if (feedback && forwardProjection < -1) {
       startSide = endSide = direction === 'TB' ? 'left' : direction === 'BT' ? 'right' : direction === 'LR' ? 'bottom' : 'top';
@@ -542,7 +561,7 @@ export function routeFlowConnections(
     }
     if (!crossSection && secondaryParallel) {
       startSide = endSide = direction === 'TB' ? 'right' : direction === 'BT' ? 'left' : direction === 'LR' ? 'top' : 'bottom';
-    } else if (!crossSection && edge.stroke === 'dotted' && !feedback
+    } else if (!crossSection && !returnAcross && edge.stroke === 'dotted' && !feedback
       && visible.some(other => other.target === edge.target && styleKey(other) !== styleKey(edge))) {
       // Differentiate arrival side without forcing a backward U-turn at the source.
       const perpDelta = vertical ? Math.abs(sourceCenter.x - targetCenter.x) : Math.abs(sourceCenter.y - targetCenter.y);
@@ -566,8 +585,14 @@ export function routeFlowConnections(
       && visible.some(other => other.target === edge.target && styleKey(other) !== styleKey(edge))
       && endSide === opposite[exits[direction]]
       ? Math.min(16, ((endSide === 'left' || endSide === 'right' ? target.box.height : target.box.width) - 16) / 3) : 0;
-    const start = port('source', startSide, startOffset + styleStartOffset);
-    const end = port('target', endSide, endOffset + styleEndOffset + dottedStyleShift);
+    const exchange = options.interfaces && !sameGroup && visible.some(other => other.source === edge.target && other.target === edge.source);
+    const exchangeOffset = exchange ? (forwardProjection > 0 ? 1 : -1) * Math.min(40, (vertical
+      ? Math.min(source.box.width, target.box.width) : Math.min(source.box.height, target.box.height)) * 0.28) : 0;
+    if (returnAcross && !exchange && hasIncomingReturn(edge.target) && hasOutgoingReturn(edge.target)) {
+      endSide = opposite[towardPeer];
+    }
+    const start = port('source', startSide, exchangeOffset || startOffset + styleStartOffset);
+    const end = port('target', endSide, exchangeOffset || endOffset + styleEndOffset + dottedStyleShift);
     if (!crossSection && !feedback && fork && source.node?.node.shape === 'diamond') {
       const span = distance(start.point, end.point);
       start.normal = { x: (end.point.x - start.point.x) / span, y: (end.point.y - start.point.y) / span };
@@ -578,7 +603,7 @@ export function routeFlowConnections(
       .map(([, entity]) => expanded(entity.box, padding));
     const unrelatedGroups: Box[] = layout.groups
       .filter(group => !insideEntity(edge.source, group.group.id) && !insideEntity(edge.target, group.group.id))
-      .map(group => ({ x: group.x + 2, y: group.y + 2, width: Math.max(0, group.width - 4), height: Math.max(0, group.height - 4) }));
+      .map(group => expanded(group, options.interfaces ? 2 : -2));
     const softObstacles = [
       ...captions.filter(box => !overlaps(box, source.box) && !overlaps(box, target.box)),
       ...preservedLabels,
@@ -589,7 +614,12 @@ export function routeFlowConnections(
     const clearNodesOnly = (path: CurvePath): boolean => !nodeObstacles.some(box => curveIntersectsBox(path, box))
       && !(source.node && curveIntersectsNode(path, source.node))
       && !(target.node && curveIntersectsNode(path, target.node));
-    const clear = (path: CurvePath): boolean => clearNodesOnly(path)
+    const withinBounds = (path: CurvePath, bounds: Box): boolean => {
+      const box = curveBounds(path);
+      return box.x >= bounds.x && box.y >= bounds.y
+        && box.x + box.width <= bounds.x + bounds.width && box.y + box.height <= bounds.y + bounds.height;
+    };
+    const clear = (path: CurvePath): boolean => (!options.bounds || withinBounds(path, options.bounds)) && clearNodesOnly(path)
       && !softObstacles.some(box => curveIntersectsBox(path, box))
       && !conflict(edge, 'source', path.start)
       && !conflict(edge, 'target', path.segments.at(-1)?.end ?? path.start);
@@ -734,6 +764,7 @@ export function routeFlowConnections(
       let startStem = sourceLabel ? labelExtent + 12
         : outgoing.length > 2 && source.node?.node.shape !== 'diamond' && parallel.length === 1 ? stem : 0;
       let targetStem = targetLabel ? labelExtent + 12 : incoming.length > 2 && parallel.length === 1 ? stem : 0;
+      if (options.interfaces) startStem = targetStem = 0;
       // Reserve at least half the run for the bend, even when a label is wide.
       const run = (end.point.x - start.point.x) * start.normal.x + (end.point.y - start.point.y) * start.normal.y;
       if (run > 0 && startStem + targetStem > run / 2 && start.normal.x === -end.normal.x && start.normal.y === -end.normal.y) {
@@ -761,7 +792,7 @@ export function routeFlowConnections(
       } else if (parallel.length > 1 && !feedback) {
         const main = parallelCurve(startJunction, endJunction, (parallel.indexOf(edge) - (parallel.length - 1) / 2) * 48, direction);
         candidates.push({ path: withStems(main, start, end), label: main });
-      } else if (!crossSection && feedback && forwardProjection < -1) {
+      } else if (!crossSection && !returnAcross && feedback && forwardProjection < -1) {
         const styles = [...new Set(visible.filter(other => other.target === edge.target && !forward.has(other.id)).map(styleKey))];
         const feedbackSides: Side[] = styles.length > 1 ? [startSide] : [startSide, opposite[startSide]];
         for (const side of feedbackSides) {
@@ -951,13 +982,18 @@ export function routeFlowConnections(
         && !layout.nodes.some(node => overlaps(box, node))
         && !preservedLabels.some(label => overlaps(box, label));
     };
-    if (clearAt(caption.x)) continue;
     const right = group.x + group.width - caption.width - 8;
+    if (options.interfaces) caption.x = Math.max(group.x + 8, Math.min(caption.x, right));
+    if (clearAt(caption.x)) continue;
     for (let x = group.x + 8; x <= right; x += 8) {
       if (clearAt(x)) { caption.x = x; break; }
     }
   }
   const allCaptions = [...sectionCaptions, ...layout.groups.flatMap(group => group.caption ? [expanded(group.caption, 5)] : [])];
+  const markers = docks.flatMap(({ edge, endpoint, point }) => {
+    const marker = endpoint === 'source' ? edge.startMarker : edge.endMarker;
+    return marker === 'none' ? [] : [expanded({ ...point, width: 0, height: 0 }, Math.ceil(markerDepth[marker]) + 1)];
+  });
   const labelClearance = 7;
   const crowdingPenalty = 200;
   for (const positioned of placed) {
@@ -982,10 +1018,18 @@ export function routeFlowConnections(
         { x: group.x, y: group.y + group.height - 2, width: group.width, height: 4 },
       ]);
       const fractions = [0.5, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65, 0.3, 0.7, 0.25, 0.75, 0.2, 0.8, 0.15, 0.85, 0.1, 0.9];
+      const from = entities.get(edge.source)!.box;
+      const to = entities.get(edge.target)!.box;
+      const left = Math.min(from.x + from.width, to.x + to.width) + 2;
+      const right = Math.max(from.x, to.x) - 2;
+      const room = right - left - 6;
+      const widths = new Set([160, 112, 80]);
+      if (room > 80 && room < 160) widths.add(room);
       let bestLabel: { box: Box; lines: string[]; penalty: number } | undefined;
-      for (const maxWidth of [160, 112, 80]) {
+      for (const maxWidth of [...widths].sort((a, b) => b - a)) {
         const lines = wrapText(edge.label, maxWidth, EDGE_FONT_SIZE, measure);
-        const width = Math.max(...lines.map(line => measure(line, EDGE_FONT_SIZE))) + 10;
+        const padding = lines.length > 1 ? 4 : maxWidth === room ? 6 : 10;
+        const width = Math.max(...lines.map(line => measure(line, EDGE_FONT_SIZE))) + padding;
         const height = lines.length * EDGE_LINE_HEIGHT + 6;
         // Keep the center or one face of the label anchored to the wire.
         const offsets = [{ x: 0, y: 0 }, { x: 0, y: height / 2 + 2 }, { x: 0, y: -height / 2 - 2 },
@@ -996,10 +1040,22 @@ export function routeFlowConnections(
             for (const delta of offsets) {
               const point = advance(location.point, delta, 1);
               const box = { x: point.x - width / 2, y: point.y - height / 2, width, height };
+              if (!delta.x && width <= right - left && point.x >= left && point.x <= right) {
+                box.x = Math.max(left, Math.min(box.x, right - width));
+              }
+              // Slide the label off a nearby arrowhead without losing its wire.
+              const marker = !delta.x && !delta.y && markers.find(marker => overlaps(box, marker));
+              if (marker) {
+                const dx = marker.x < point.x ? marker.x + marker.width - box.x : marker.x - box.x - width;
+                const dy = marker.y < point.y ? marker.y + marker.height - box.y : marker.y - box.y - height;
+                const shifted = Math.abs(dx) < Math.abs(dy) ? { ...box, x: box.x + dx } : { ...box, y: box.y + dy };
+                if (curveIntersectsBox(fullPath, expanded(shifted, 4))) Object.assign(box, shifted);
+              }
               if (nodeBoxes.some(obstacle => overlaps(box, obstacle))) continue;
               let penalty = pathIdx * 80 + (maxWidth < 160 ? 25 : 0) + Math.abs(fraction - 0.5) * 180 + (delta.x || delta.y ? 35 : 0);
               if (existingLabels.some(obstacle => overlaps(box, obstacle))) penalty += 5000;
               if (allCaptions.some(obstacle => overlaps(box, obstacle))) penalty += 4500;
+              if (markers.some(marker => overlaps(box, marker))) penalty += 400;
               if (borders.some(border => overlaps(box, border))) penalty += 140;
               const halo = expanded(box, labelClearance);
               for (const other of placed) {

@@ -1,6 +1,6 @@
 import type { Box, DiagramLayout, Paint, Point, PositionedNode } from './model.ts';
 import { edgeDescription } from './layout.ts';
-import { nodePolygon } from './geometry.ts';
+import { markerDepth, nodePolygon } from './geometry.ts';
 import { EDGE_FONT_SIZE, EDGE_LINE_HEIGHT, NODE_FONT_SIZE, NODE_LINE_HEIGHT } from './text.ts';
 import { curveData } from './curves.ts';
 
@@ -117,10 +117,10 @@ export function renderDiagram(layout: DiagramLayout, select: (selection: Selecti
     .edge.is-selected > .edge-line { stroke: #247f83; stroke-width: 2; opacity: 1; }
     .group.is-selected > rect { stroke: #247f83; stroke-width: 2; }
   `));
-  for (const marker of ['arrow', 'circle', 'cross']) {
+  for (const marker of ['arrow', 'circle', 'cross'] as const) {
     const mark = element('marker', {
       id: `${prefix}-${marker}`, markerWidth: marker === 'cross' ? 9 : 7, markerHeight: marker === 'cross' ? 9 : 7,
-      refX: marker === 'cross' ? 9 : marker === 'circle' ? 7 : 6.5, refY: marker === 'cross' ? 4.5 : 3.5,
+      refX: markerDepth[marker], refY: marker === 'cross' ? 4.5 : 3.5,
       orient: 'auto-start-reverse', markerUnits: 'userSpaceOnUse', viewBox: marker === 'cross' ? '0 0 9 9' : '0 0 7 7',
     });
     if (marker === 'arrow') mark.append(element('path', { d: 'M 0 0 L 7 3.5 L 0 7 Z', fill: 'context-stroke' }));

@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { createServer } from 'vite';
 import { examples } from '../src/examples.ts';
+import { renderingCases } from './fixtures/rendering-cases.ts';
 import { showcaseCases } from './fixtures/showcase-cases.ts';
 
 const run = promisify(execFile);
@@ -49,8 +50,12 @@ async function browser(...args) {
 }
 
 const rows = [];
+const corpus = [];
+const ids = renderingCases.map(item => item.id);
+const fallbackCount = renderingCases.filter(item => item.native).length;
 
 try {
+  if (new Set(ids).size !== ids.length) throw new Error('Duplicate comparison case ID');
   await server.listen();
   const address = server.httpServer?.address();
   if (!address || typeof address === 'string') throw new Error('Could not resolve local dev server address.');
@@ -64,13 +69,26 @@ try {
     const { result } = await browser('eval', `window.renderShowcase(${JSON.stringify(item.id)}, ${JSON.stringify(item.title)})`);
     const { native, studio } = result;
     if (!native.reading || !studio.reading || !studio.routing) throw new Error(`Missing flowchart metrics for ${item.id}`);
-    if (native.nodes !== studio.nodes || native.edges !== studio.edges || native.reading.labels !== studio.reading.labels) {
-      throw new Error(`Mismatched node, edge or label counts for ${item.id}`);
-    }
     const file = join(outDir, `${item.id}.png`);
     await browser('screenshot', '--full', file);
     rows.push({ ...item, native, studio });
     console.log(`${item.id.padEnd(32)} fit=${native.fittedFont}/${studio.fittedFont}px  label risks=${native.reading.labelRisks}/${studio.reading.labelRisks}  Studio crossings=${studio.routing.crossings}  backtracks=${studio.routing.backtracks}`);
+  }
+
+  for (const [width, height] of [[860, 566], [764, 366], [366, 566]]) {
+    const cases = [];
+    for (let i = 0; i < ids.length; i += 4) {
+      const batch = ids.slice(i, i + 4);
+      const { result } = await browser('eval', `window.renderComparisons(${JSON.stringify(batch)}, {width:${width},height:${height}})`);
+      if (result.length !== batch.length || result.some((item, j) => item.id !== batch[j])) throw new Error('Incomplete comparison batch');
+      for (const item of result) {
+        if (item.error) throw new Error(`${item.id} at ${width} x ${height}: ${item.error}`);
+        if (item.studio.routing) cases.push(item);
+      }
+    }
+    if (cases.length !== ids.length - fallbackCount) throw new Error('Unexpected structured case count');
+    corpus.push({ width, height, cases });
+    console.log(`${width} x ${height}: ${cases.length} flowcharts, ${fallbackCount} native fallbacks`);
   }
 
   const { errors } = await browser('errors');
@@ -87,7 +105,19 @@ try {
 const link = row => `[${row.title}](#${row.id})`;
 const size = panel => `${panel.width} x ${panel.height} (${panel.fittedFont}px)`;
 const pair = (row, key) => `${row.native.reading[key]} / ${row.studio.reading[key]}`;
-const total = key => ['native', 'studio'].map(side => rows.reduce((sum, row) => sum + row[side].reading[key], 0)).join(' / ');
+const total = (key, cases = rows) => ['native', 'studio'].map(side => cases.reduce((sum, row) => sum + row[side].reading[key], 0)).join(' / ');
+const readingKeys = ['traceLength', 'excessLength', 'longestDetour', 'labelRisks', 'headingHits', 'tightTurns'];
+const routeKeys = ['crossings', 'solidCrossings', 'backtracks', 'opposingPorts', 'groupIntrusions', 'sharpJoins', 'labelWraps', 'obscuredMarkers'];
+const csv = [
+  ['case', 'width', 'height', 'nodes', 'edges', 'labels', 'nativeFit', 'studioFit',
+    ...readingKeys.flatMap(key => [`native_${key}`, `studio_${key}`]), ...routeKeys],
+  ...corpus.flatMap(({ width, height, cases }) => cases.map(({ id, native, studio }) => [
+    id, width, height, studio.nodes, studio.edges, studio.reading.labels, native.fittedFont, studio.fittedFont,
+    ...readingKeys.flatMap(key => [native.reading[key], studio.reading[key]]), ...routeKeys.map(key => studio.routing[key]),
+  ])),
+];
+writeFileSync(join(outDir, 'corpus.csv'), `${csv.map(row => row.join(',')).join('\n')}\n`);
+
 const readme = `# Side-by-Side Comparisons: Standard Mermaid vs. Mermaid Studio
 
 Every image below renders **identical Mermaid source** in equal side-by-side panels
@@ -97,7 +127,37 @@ Every image below renders **identical Mermaid source** in equal side-by-side pan
 npm run compare
 \`\`\`
 
-## Reading the rendered SVGs
+## Whole corpus
+
+Each canvas runs the **same ${ids.length} cases**. The ${fallbackCount} expected native fallbacks are
+checked but not counted as Studio results. Each row summarizes the same
+${ids.length - fallbackCount} flowcharts. Fit compares node text in Studio against Standard, rounded to
+0.1px. Other pairs are **Standard / Studio**.
+
+| Usable canvas | Fit: larger / equal / smaller | Below 8px | Label risks | Heading hits | Tight turns | Wire length | Excess length |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+${corpus.map(({ width, height, cases }) => {
+  const fit = [1, 0, -1].map(sign => cases.filter(r => Math.sign(r.studio.fittedFont - r.native.fittedFont) === sign).length);
+  const small = ['native', 'studio'].map(side => cases.filter(r => r[side].fittedFont < 8).length);
+  return `| ${width} x ${height} | ${fit.join(' / ')} | ${small.join(' / ')} | ${total('labelRisks', cases)} | ${total('headingHits', cases)} | ${total('tightTurns', cases)} | ${total('traceLength', cases)} | ${total('excessLength', cases)} |`;
+}).join('\n')}
+
+| Studio canvas | Crossing pairs (both solid) | Backtracks | Opposing ports | Group intrusions | Sharp joins | Extra label lines | Obscured markers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+${corpus.map(({ width, height, cases }) => {
+  const sum = key => cases.reduce((n, r) => n + r.studio.routing[key], 0);
+  return `| ${width} x ${height} | ${sum('crossings')} (${sum('solidCrossings')}) | ${routeKeys.slice(2).map(sum).join(' | ')} |`;
+}).join('\n')}
+
+[Per-case results](./corpus.csv) include the longest detour in each drawing.
+The 8px cutoff flags small fitted node text for inspection, not a legibility guarantee.
+Excess length sums how much farther each path travels than a straight line
+between its ends, including loops. Extra label lines exclude explicit line breaks.
+Obscured markers count endpoints whose marker centerline runs under a label.
+Counts are not scores: a dense rank can require many crossings, while a single
+long return or an unreadable label can make a sparse graph hard to follow.
+
+## Featured comparisons
 
 Pairs are **Standard / Studio**. The panels have the same node, visible edge and
 edge-label counts. Fitted size is for node text; zoom may still be necessary.

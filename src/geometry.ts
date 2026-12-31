@@ -1,5 +1,7 @@
 import type { Box, Point, PositionedNode, Shape } from './model.ts';
 
+export const markerDepth = { arrow: 6.5, circle: 7, cross: 9 };
+
 export function alignPorts(points: Point[]): Point[] {
   // Compound ELK ports are rounded independently. Remove their subpixel offsets
   // before intersecting the route with a node's actual outline.

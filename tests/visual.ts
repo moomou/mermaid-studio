@@ -26,9 +26,14 @@ interface Comparison {
   error?: string;
 }
 
+interface Canvas {
+  width: number;
+  height: number;
+}
+
 declare global {
   interface Window {
-    renderComparisons: (ids: string[]) => Promise<Comparison[]>;
+    renderComparisons: (ids: string[], canvas?: Canvas) => Promise<Comparison[]>;
     renderShowcase: (id: string, title?: string) => Promise<Comparison>;
     comparisonResults: Comparison[];
   }
@@ -39,13 +44,14 @@ const measure = browserMeasure();
 const main = document.querySelector<HTMLElement>('#comparisons')!;
 const mount = document.querySelector<HTMLElement>('#mount')!;
 
-function panel(parent: HTMLElement, name: string, svg: SVGSVGElement): PanelMetrics {
+function panel(parent: HTMLElement, name: string, svg: SVGSVGElement, flowchart: boolean, canvas?: Canvas): PanelMetrics {
   const container = document.createElement('div');
   container.className = 'panel';
   const caption = document.createElement('div');
   caption.className = 'caption';
   const drawing = document.createElement('div');
   drawing.className = 'drawing';
+  if (canvas) drawing.style.height = `${canvas.height + 24}px`;
   drawing.append(svg);
   container.append(caption, drawing);
   parent.append(container);
@@ -64,64 +70,14 @@ function panel(parent: HTMLElement, name: string, svg: SVGSVGElement): PanelMetr
     nodes: svg.querySelectorAll('.node').length,
     edges: svg.querySelectorAll('.edge, .flowchart-link').length,
     layout: svg.dataset.layout,
-    reading: svg.querySelector('.flowchart-link, .edge-line') ? svgReadingMetrics(svg) : undefined,
+    reading: flowchart ? svgReadingMetrics(svg) : undefined,
   };
   caption.textContent = `${name} | ${metrics.width} x ${metrics.height} | fitted label ${metrics.fittedFont}px`;
   svg.dataset.originalViewBox = `${x} ${y} ${width} ${height}`;
   return metrics;
 }
 
-window.renderComparisons = async ids => {
-  document.body.classList.remove('showcase');
-  main.replaceChildren();
-  const results: Comparison[] = [];
-  for (const id of ids) {
-    const example = renderingCases.find(item => item.id === id);
-    if (!example) throw new Error(`Unknown comparison case: ${id}`);
-    const article = document.createElement('article');
-    const heading = document.createElement('h2');
-    heading.textContent = id;
-    const pair = document.createElement('div');
-    pair.className = 'pair';
-    article.append(heading, pair);
-    main.append(article);
-    const result: Comparison = { id };
-    try {
-      const markup = await renderNative(example.source, mount);
-      const template = document.createElement('template');
-      template.innerHTML = markup;
-      const native = template.content.querySelector('svg')!;
-      const graph = await parseSource(example.source);
-      native.style.backgroundColor = graph.background;
-      result.native = panel(pair, 'Standard Mermaid', native);
-      let studio: SVGSVGElement;
-      let routing: RouteMetrics | undefined;
-      if (graph.kind === 'flowchart') {
-        const layout = await layoutGraph(graph, engine, {
-          automatic: true, detail: true, measure, aspectRatio: (pair.clientWidth / 2 - 24) / 366,
-        });
-        routing = layoutMetrics(layout);
-        studio = renderDiagram(layout, () => {});
-      } else {
-        studio = native.cloneNode(true) as SVGSVGElement;
-      }
-      result.studio = { ...panel(pair, graph.kind === 'flowchart' ? 'Mermaid Studio' : 'Mermaid Studio (native)', studio), routing };
-    } catch (error) {
-      result.error = error instanceof Error ? error.message : String(error);
-      const failure = document.createElement('div');
-      failure.className = 'panel failure';
-      failure.textContent = result.error;
-      pair.append(failure);
-    }
-    results.push(result);
-  }
-  window.comparisonResults = results;
-  return results;
-};
-
-window.renderShowcase = async (id, title) => {
-  document.body.classList.add('showcase');
-  main.replaceChildren();
+async function renderPair(id: string, title?: string, canvas?: Canvas): Promise<Comparison> {
   const example = renderingCases.find(item => item.id === id);
   if (!example) throw new Error(`Unknown comparison case: ${id}`);
   const article = document.createElement('article');
@@ -129,6 +85,7 @@ window.renderShowcase = async (id, title) => {
   heading.textContent = title ? `${title} — Standard Mermaid vs. Mermaid Studio` : id;
   const pair = document.createElement('div');
   pair.className = 'pair';
+  if (canvas) pair.style.width = `${2 * (canvas.width + 24) + 1}px`;
   article.append(heading, pair);
   main.append(article);
   const result: Comparison = { id };
@@ -137,20 +94,59 @@ window.renderShowcase = async (id, title) => {
   template.innerHTML = markup;
   const native = template.content.querySelector('svg')!;
   const graph = await parseSource(example.source);
+  if ((graph.kind === 'native') !== Boolean(example.native)) throw new Error(`Unexpected renderer for ${id}`);
   native.style.backgroundColor = graph.background;
-  result.native = panel(pair, 'Standard Mermaid', native);
+  result.native = panel(pair, 'Standard Mermaid', native, graph.kind === 'flowchart', canvas);
+  const drawing = pair.querySelector<HTMLElement>('.drawing')!;
   let studio: SVGSVGElement;
   let routing: RouteMetrics | undefined;
   if (graph.kind === 'flowchart') {
     const layout = await layoutGraph(graph, engine, {
-      automatic: true, detail: true, measure, aspectRatio: (pair.clientWidth / 2 - 24) / 566,
+      automatic: true, detail: true, measure, aspectRatio: (drawing.clientWidth - 24) / (drawing.clientHeight - 24),
     });
     routing = layoutMetrics(layout);
     studio = renderDiagram(layout, () => {});
   } else {
     studio = native.cloneNode(true) as SVGSVGElement;
   }
-  result.studio = { ...panel(pair, graph.kind === 'flowchart' ? 'Mermaid Studio' : 'Mermaid Studio (native)', studio), routing };
+  const name = graph.kind === 'flowchart' ? 'Mermaid Studio' : 'Mermaid Studio (native)';
+  result.studio = { ...panel(pair, name, studio, graph.kind === 'flowchart', canvas), routing };
+  if (graph.kind === 'flowchart') {
+    const edges = graph.edges.filter(edge => edge.stroke !== 'invisible');
+    for (const side of [result.native, result.studio]) {
+      if (side.nodes !== graph.nodes.length || side.edges !== edges.length
+        || (side.reading?.labels ?? 0) !== edges.filter(edge => edge.label).length) {
+        throw new Error(`Node, edge or label count mismatch for ${id}`);
+      }
+    }
+  }
+  return result;
+}
+
+window.renderComparisons = async (ids, canvas) => {
+  document.body.classList.remove('showcase');
+  main.replaceChildren();
+  const results: Comparison[] = [];
+  for (const id of ids) {
+    try {
+      results.push(await renderPair(id, undefined, canvas));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      results.push({ id, error: message });
+      const failure = document.createElement('div');
+      failure.className = 'panel failure';
+      failure.textContent = message;
+      main.lastElementChild?.querySelector('.pair')?.append(failure);
+    }
+  }
+  window.comparisonResults = results;
+  return results;
+};
+
+window.renderShowcase = async (id, title) => {
+  document.body.classList.add('showcase');
+  main.replaceChildren();
+  const result = await renderPair(id, title);
   window.comparisonResults = [result];
   return result;
 };

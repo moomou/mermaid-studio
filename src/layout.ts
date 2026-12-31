@@ -4,11 +4,12 @@ import type {
   PositionedEdge, PositionedSection, Section, Structure, TextLine,
 } from './model.ts';
 import { buildStructure } from './structure.ts';
+import { interfaceLayout } from './interface-layout.ts';
 import { approximateMeasure, EDGE_FONT_SIZE, EDGE_LINE_HEIGHT, NODE_FONT_SIZE, NODE_LINE_HEIGHT, nodeLines, wrapText } from './text.ts';
 import type { MeasureText } from './text.ts';
 import { routeConnections } from './routing.ts';
 import { flowBacktracks, forwardEdges, positionGroupCaptions, routeFlowConnections } from './flow-routing.ts';
-import { curveBounds, curveCost, curveIntersectsBox, curvesCross, flattenCurve, sampleCurve, sampleIntersectsBox } from './curves.ts';
+import { curveBounds, curveCost, curveIntersectsBox, curvesCross, flattenCurve, pathExcess, sampleCurve, sampleIntersectsBox } from './curves.ts';
 
 export interface LayoutSettings {
   automatic: boolean;
@@ -265,10 +266,80 @@ export async function layoutGraph(
       && solidCrossings(bestRegions) + 3 <= solidCrossings(connected)
       && solidCrossings(bestRegions) <= solidCrossings(connected) * 0.65
       && bestRegionCost < connectedCost * 0.98);
-    if (bestRegions && (!connected || hasMixedDirections || untangles || bestRegionCost < connectedCost * 0.88)) return bestRegions;
+    if (bestRegions && (!connected || hasMixedDirections || untangles || bestRegionCost < connectedCost * 0.88)) connected = bestRegions;
   }
   if (!connected) throw failure;
-  return connected;
+  const measure = settings.measure ?? approximateMeasure;
+  const current = repairObstructedRoutes(connected, measure, forward, aspectRatio);
+  const alternative = interfaceLayout(current, measure);
+  if (alternative && extent(alternative, aspectRatio) <= extent(current, aspectRatio)) {
+    try {
+      routeFlowConnections(alternative, measure, { forward, interfaces: true });
+      assertComplete(alternative);
+      if (extent(alternative, aspectRatio) <= extent(current, aspectRatio) && !obstructedRoutes(alternative).length
+        && !crowdedLabels(alternative) && flowBacktracks(alternative, forward) <= flowBacktracks(current, forward)
+        && solidCrossings(alternative) <= solidCrossings(current) && longestDetour(alternative) <= longestDetour(current)
+        && layoutCost(alternative, aspectRatio) < layoutCost(current, aspectRatio)) return alternative;
+    } catch {
+      // A shallow group layout is optional.
+    }
+  }
+  return current;
+}
+
+function extent(layout: DiagramLayout, aspectRatio: number): number {
+  return Math.max(layout.width / aspectRatio, layout.height);
+}
+
+function longestDetour(layout: DiagramLayout): number {
+  return Math.max(0, ...layout.edges.flatMap(route => route.curves?.map(path => pathExcess(flattenCurve(path))) ?? []));
+}
+
+function crowdedLabels(layout: DiagramLayout): number {
+  return layout.edges.filter(route => {
+    if (!route.label) return false;
+    const { x, y, width, height } = route.label;
+    const halo = { x: x - 6, y: y - 6, width: width + 12, height: height + 12 };
+    return !route.curves?.some(path => curveIntersectsBox(path, halo))
+      || layout.edges.some(other => route !== other && other.curves?.some(path => curveIntersectsBox(path, halo)));
+  }).length;
+}
+
+function obstructedRoutes(layout: DiagramLayout): PositionedEdge[] {
+  if (!layout.groups.length) return [];
+  const parents = new Map([...layout.graph.nodes, ...layout.graph.groups].map(entity => [entity.id, entity.parent]));
+  const inside = (id: string, groupId: string): boolean => {
+    let current: string | undefined = id;
+    while (current) { if (current === groupId) return true; current = parents.get(current); }
+    return false;
+  };
+  return layout.edges.filter(({ edge, curves }) =>
+    layout.groups.some(group => {
+      const unrelated = !inside(edge.source, group.group.id) && !inside(edge.target, group.group.id);
+      const box = unrelated ? group : group.caption;
+      return box && curves?.some(path => curveIntersectsBox(path, box));
+    }));
+}
+
+// The internal wires are routed before frames expand around loops and labels.
+// Retry obstructed wires only, using the final bounds of the chosen layout.
+function repairObstructedRoutes(layout: DiagramLayout, measure: MeasureText, forward: Set<string>, aspectRatio: number): DiagramLayout {
+  const affected = obstructedRoutes(layout);
+  if (!affected.length) return layout;
+  const preserve = new Set(layout.edges.filter(route => !affected.includes(route)).map(route => route.edge.id));
+  const candidate = structuredClone(layout);
+  try {
+    const limit = extent(layout, aspectRatio);
+    const bounds = { x: 16, y: 48, width: limit * aspectRatio - 32, height: limit - 64 };
+    routeFlowConnections(candidate, measure, { forward, preserve, bounds });
+    assertComplete(candidate);
+    if (extent(candidate, aspectRatio) <= limit && obstructedRoutes(candidate).length < affected.length && crowdedLabels(candidate) <= crowdedLabels(layout)
+      && solidCrossings(candidate) <= solidCrossings(layout)
+      && flowBacktracks(candidate, forward) <= flowBacktracks(layout, forward)) return candidate;
+  } catch {
+    // A tightly packed obstacle may have no other feasible route.
+  }
+  return layout;
 }
 
 function solidCrossings(layout: DiagramLayout): number {
@@ -355,7 +426,7 @@ function layoutCost(layout: DiagramLayout, aspectRatio: number): number {
       if (sampleIntersectsBox(item.sample, box)) intrusions++;
     }
   }
-  return Math.max(layout.width / aspectRatio, layout.height) + Math.sqrt(layout.width * layout.height) * 0.06
+  return extent(layout, aspectRatio) + Math.sqrt(layout.width * layout.height) * 0.06
     + (length * 0.1 + detour * 0.18 + backJump * 0.35 + bends * 8) / count
     + crossCount * 4 + (crossingWeight / count) * 420 + intrusions * 140;
 }

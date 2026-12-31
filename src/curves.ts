@@ -81,10 +81,15 @@ export function channelCurve(start: Port, w1: Point, w2: Point, tangent: Point, 
 }
 
 export function viaCurve(start: Port, waypoint: Point, tangent: Point, end: Port, handleScale = 0.42): CurvePath {
-  const d1 = distance(start.point, waypoint);
-  const d2 = distance(waypoint, end.point);
-  const h1 = Math.max(16, Math.min(130, d1 * handleScale));
-  const h2 = Math.max(16, Math.min(130, d2 * handleScale));
+  const facing = start.normal.x === -end.normal.x && start.normal.y === -end.normal.y;
+  const handle = (port: Port) => {
+    const projection = (waypoint.x - port.point.x) * port.normal.x + (waypoint.y - port.point.y) * port.normal.y;
+    // A long sideways run must not pull a perpendicular approach past its turn.
+    const limit = facing && projection > 0 && port.normal.x * tangent.x + port.normal.y * tangent.y === 0 ? projection : Infinity;
+    return Math.max(16, Math.min(130, distance(port.point, waypoint) * handleScale, limit));
+  };
+  const h1 = handle(start);
+  const h2 = handle(end);
   const mid = clone(waypoint);
   return {
     start: clone(start.point),
@@ -306,6 +311,13 @@ export function curveData(path: CurvePath): string {
 export interface CurveSample {
   points: Point[];
   bounds: Box;
+}
+
+export function pathExcess(points: Point[]): number {
+  if (points.length < 2) return 0;
+  let arc = 0;
+  for (let i = 1; i < points.length; i++) arc += distance(points[i - 1], points[i]);
+  return Math.max(0, arc - distance(points[0], points.at(-1)!));
 }
 
 export function sampleCurve(path: CurvePath, tolerance = 0.5): CurveSample {

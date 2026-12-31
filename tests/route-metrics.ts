@@ -1,9 +1,12 @@
 import type { Box, CurvePath, DiagramLayout, Point } from '../src/model.ts';
-import { curvesCross, distance, sampleCurve, sampleIntersectsBox, segmentIntersectsBox } from '../src/curves.ts';
+import { curvesCross, distance, mix, sampleCurve, sampleIntersectsBox, segmentIntersectsBox } from '../src/curves.ts';
 import { flowBacktracks } from '../src/flow-routing.ts';
+import { markerDepth } from '../src/geometry.ts';
 
 export interface ReadingMetrics {
   traceLength: number;
+  excessLength: number;
+  longestDetour: number;
   tightTurns: number;
   labelRisks: number;
   labels: number;
@@ -33,8 +36,11 @@ export function readingMetrics(traces: Trace[], labels: { id: string; box: Box }
     const lengths = distance(a, p) * distance(p, b);
     return lengths > 0 && dot <= 0.5 * lengths;
   })).length;
+  const detours = traces.map(({ length, points }) => Math.max(0, length - distance(points[0], points.at(-1)!)));
   return {
     traceLength: Math.round(traces.reduce((total, trace) => total + trace.length, 0)),
+    excessLength: Math.round(detours.reduce((sum, length) => sum + length, 0)),
+    longestDetour: Math.round(Math.max(0, ...detours)),
     tightTurns, labelRisks, labels: labels.length,
     headingHits: headings.filter(box => traces.some(trace => touches(trace, box))).length,
   };
@@ -80,6 +86,9 @@ interface CurveMetrics {
 
 export interface RouteMetrics extends CurveMetrics {
   crossings: number;
+  solidCrossings: number;
+  labelWraps: number;
+  obscuredMarkers: number;
   groupIntrusions: number;
   opposingPorts: number;
   backtracks: number;
@@ -93,13 +102,17 @@ export function layoutMetrics(layout: DiagramLayout): RouteMetrics {
     return { edge, paths: curves.map(curve => sampleCurve(curve)) };
   });
   let crossings = 0;
+  let solidCrossings = 0;
   for (let i = 0; i < samples.length; i++) {
     for (let j = i + 1; j < samples.length; j++) {
       const a = samples[i];
       const b = samples[j];
       const shareEndpoint = a.edge.source === b.edge.source || a.edge.source === b.edge.target
         || a.edge.target === b.edge.source || a.edge.target === b.edge.target;
-      if (a.paths.some(path => b.paths.some(other => curvesCross(path, other, shareEndpoint)))) crossings++;
+      if (a.paths.some(path => b.paths.some(other => curvesCross(path, other, shareEndpoint)))) {
+        crossings++;
+        if (a.edge.stroke !== 'dotted' && b.edge.stroke !== 'dotted') solidCrossings++;
+      }
     }
   }
   const parents = new Map([...layout.graph.nodes, ...layout.graph.groups].map(entity => [entity.id, entity.parent]));
@@ -120,7 +133,22 @@ export function layoutMetrics(layout: DiagramLayout): RouteMetrics {
   for (const a of samples) for (const b of samples) {
     if (a !== b && a.edge.target === b.edge.source && distance(a.paths.at(-1)!.points.at(-1)!, b.paths[0].points[0]) < 10) opposingPorts++;
   }
-  return { ...base, crossings, groupIntrusions, opposingPorts, backtracks: flowBacktracks(layout) };
+  const labelWraps = visible.reduce((total, route) => total + (route.label
+    ? Math.max(0, route.label.lines.length - route.edge.label.split('\n').length) : 0), 0);
+  let obscuredMarkers = 0;
+  for (const { edge, curves } of visible) {
+    const first = curves![0];
+    const last = curves!.at(-1)!.segments.at(-1)!;
+    for (const [marker, tip, control] of [
+      [edge.startMarker, first.start, first.segments[0].control1],
+      [edge.endMarker, last.end, last.control2],
+    ] as const) {
+      if (marker === 'none' || distance(tip, control) < 1e-6) continue;
+      const back = mix(tip, control, markerDepth[marker] / distance(tip, control));
+      if (visible.some(route => route.label && segmentIntersectsBox(tip, back, route.label))) obscuredMarkers++;
+    }
+  }
+  return { ...base, crossings, solidCrossings, labelWraps, obscuredMarkers, groupIntrusions, opposingPorts, backtracks: flowBacktracks(layout) };
 }
 
 export function curveMetrics(paths: CurvePath[]): CurveMetrics {

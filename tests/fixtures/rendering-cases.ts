@@ -4,10 +4,11 @@ import { showcaseCases } from './showcase-cases.ts';
 export interface RenderingCase {
   id: string;
   source: string;
+  native?: boolean;
 }
 
 export const renderingCases: RenderingCase[] = [
-  ...examples.map(({ id, source }) => ({ id, source })),
+  ...examples.map(({ id, source }) => ({ id, source, native: id === 'sequence' })),
   ...showcaseCases.map(({ id, source }) => ({ id, source })),
   ...['TB', 'BT', 'LR', 'RL'].map(direction => ({
     id: `chain-${direction.toLowerCase()}`,
@@ -180,10 +181,12 @@ export const renderingCases: RenderingCase[] = [
   },
   {
     id: 'native-shape',
+    native: true,
     source: 'flowchart LR\n A@{ shape: cloud, label: "Cloud" } --> B[Application] --> C[(Data)]',
   },
   {
     id: 'state',
+    native: true,
     source: `stateDiagram-v2
       [*] --> Idle
       Idle --> Running: Start
@@ -194,6 +197,7 @@ export const renderingCases: RenderingCase[] = [
   },
   {
     id: 'class',
+    native: true,
     source: `classDiagram
       class Order {
         +String id
@@ -207,6 +211,7 @@ export const renderingCases: RenderingCase[] = [
   },
   {
     id: 'entity-relationship',
+    native: true,
     source: `erDiagram
       CUSTOMER ||--o{ ORDER : places
       ORDER ||--|{ LINE_ITEM : contains
@@ -214,6 +219,7 @@ export const renderingCases: RenderingCase[] = [
   },
   {
     id: 'mindmap',
+    native: true,
     source: `mindmap
       root((Project))
         Plan
@@ -226,6 +232,7 @@ export const renderingCases: RenderingCase[] = [
   },
   {
     id: 'gantt',
+    native: true,
     source: `gantt
       title Release plan
       dateFormat YYYY-MM-DD
@@ -237,6 +244,7 @@ export const renderingCases: RenderingCase[] = [
   },
   {
     id: 'journey',
+    native: true,
     source: `journey
       title Support request
       section Report
@@ -248,6 +256,7 @@ export const renderingCases: RenderingCase[] = [
   },
   {
     id: 'pie',
+    native: true,
     source: `pie title Work allocation
       "Build" : 50
       "Test" : 30
